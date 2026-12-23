@@ -1,0 +1,960 @@
+#!/usr/bin/env node
+/**
+ * MoonVM Local Automation Server (Zero External Dependencies)
+ * Runs natively inside Android Termux (rootless) or Linux servers.
+ * Binds strictly to 127.0.0.1 by default and enforces Bearer API token authentication.
+ */
+
+import http from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import crypto from 'node:crypto';
+import { spawn, execFileSync } from 'node:child_process';
+
+const BIND_HOST = process.env.MOONVM_HOST || '127.0.0.1';
+const BIND_PORT = Number(process.env.MOONVM_PORT || 7788);
+const ROOT_DIR = process.env.MOONVM_ROOT || path.join(os.homedir(), 'MoonVM');
+const DIRS = {
+  root: ROOT_DIR,
+  disks: path.join(ROOT_DIR, 'VirtualDisks'),
+  isos: path.join(ROOT_DIR, 'ISOs'),
+  snapshots: path.join(ROOT_DIR, 'Snapshots'),
+  logs: path.join(ROOT_DIR, 'logs'),
+  config: path.join(ROOT_DIR, 'config'),
+  tmp: path.join(ROOT_DIR, 'tmp'),
+};
+const STATE_FILE = path.join(DIRS.config, 'state.json');
+const TOKEN_FILE = path.join(DIRS.config, 'server.token');
+const SERVER_LOG = path.join(DIRS.logs, 'automation-server.log');
+const ALLOWED_ISO_HOSTS = new Set([
+  'cdimage.debian.org',
+  'deb.debian.org',
+  'releases.ubuntu.com',
+  'cdimage.ubuntu.com',
+  'dl-cdn.alpinelinux.org',
+  'download.fedoraproject.org',
+  'geo.mirror.pkgbuild.com',
+  'cdimage.kali.org',
+  'download.cirros-cloud.net',
+]);
+
+for (const dir of Object.values(DIRS)) {
+  fs.mkdirSync(dir, { recursive: true });
+}
+
+function loadOrCreateToken() {
+  if (fs.existsSync(TOKEN_FILE)) {
+    const existing = fs.readFileSync(TOKEN_FILE, 'utf8').trim();
+    if (existing.length >= 24) return existing;
+  }
+  const token = crypto.randomBytes(24).toString('hex');
+  fs.writeFileSync(TOKEN_FILE, token + '\n', { mode: 0o600 });
+  return token;
+}
+
+const API_TOKEN = process.env.MOONVM_TOKEN || loadOrCreateToken();
+
+const wsClients = new Set();
+const activeDownloads = new Map();
+const runningChildren = new Map();
+
+let state = loadState();
+
+function defaultState() {
+  return {
+    version: 2,
+    vms: [],
+    isos: [],
+    tasks: [],
+    activities: [],
+  };
+}
+
+function loadState() {
+  try {
+    if (fs.existsSync(STATE_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+      return { ...defaultState(), ...parsed };
+    }
+  } catch (err) {
+    appendLog('ERROR', `Failed to read state.json: ${err.message}`);
+  }
+  return defaultState();
+}
+
+function saveState() {
+  try {
+    const tmpPath = STATE_FILE + '.tmp';
+    fs.writeFileSync(tmpPath, JSON.stringify(state, null, 2), { mode: 0o600 });
+    fs.renameSync(tmpPath, STATE_FILE);
+  } catch (err) {
+    appendLog('ERROR', `Failed to save state.json: ${err.message}`);
+  }
+}
+
+function nowIso() {
+  return new Date().toISOString();
+}
+
+function appendLog(level, message, vmId = null) {
+  const line = `${nowIso()} [${level}]${vmId ? ` [${vmId}]` : ''} ${message}`;
+  console.log(line);
+  try {
+    fs.appendFileSync(SERVER_LOG, line + '\n');
+  } catch { /* ignore log write errors */ }
+  state.activities = [{ ts: nowIso(), level, message, vmId }, ...(state.activities || [])].slice(0, 100);
+  broadcast({ type: 'log', level, message, vmId, ts: nowIso() });
+}
+
+function safeId(raw, fallback = 'item') {
+  return String(raw || '').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 48) || fallback;
+}
+
+function isInsideRoot(targetPath) {
+  const resolved = path.resolve(targetPath);
+  const rootResolved = path.resolve(ROOT_DIR);
+  return resolved === rootResolved || resolved.startsWith(rootResolved + path.sep);
+}
+
+function whichBinary(name) {
+  const pathEnv = process.env.PATH || '';
+  for (const dir of pathEnv.split(path.delimiter)) {
+    const full = path.join(dir, name);
+    try {
+      fs.accessSync(full, fs.constants.X_OK);
+      return full;
+    } catch { /* continue */ }
+  }
+  return null;
+}
+
+function runCommandQuick(bin, args = []) {
+  try {
+    return execFileSync(bin, args, { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  } catch {
+    return '';
+  }
+}
+
+function isPidAlive(pid) {
+  const num = Number(pid);
+  if (!Number.isInteger(num) || num <= 1) return false;
+  try {
+    process.kill(num, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function syncVmLiveStates() {
+  let changed = false;
+  for (const vm of state.vms) {
+    const alive = vm.pid ? isPidAlive(vm.pid) : false;
+    if (vm.status === 'RUNNING' && !alive) {
+      vm.status = 'STOPPED';
+      vm.pid = null;
+      vm.startedAt = null;
+      changed = true;
+    } else if (alive && vm.status === 'STOPPED') {
+      vm.status = 'RUNNING';
+      changed = true;
+    }
+  }
+  if (changed) saveState();
+}
+
+function collectSystemInfo() {
+  syncVmLiveStates();
+  const isTermux = Boolean(process.env.TERMUX_VERSION) || fs.existsSync('/data/data/com.termux/files/usr');
+  const qemuArm = whichBinary('qemu-system-aarch64');
+  const qemuX86 = whichBinary('qemu-system-x86_64');
+  const qemuImg = whichBinary('qemu-img');
+  const activeQemu = qemuArm || qemuX86;
+  const qemuVersion = activeQemu ? runCommandQuick(activeQemu, ['--version']).split('\n')[0] || null : null;
+  const accels = activeQemu
+    ? runCommandQuick(activeQemu, ['-accel', 'help']).split('\n').slice(1).map((s) => s.trim()).filter(Boolean)
+    : [];
+  let kvmAvailable = false;
+  try {
+    fs.accessSync('/dev/kvm', fs.constants.R_OK | fs.constants.W_OK);
+    kvmAvailable = true;
+  } catch { /* no KVM */ }
+
+  let diskTotalBytes = 0;
+  let diskFreeBytes = 0;
+  try {
+    const dfOut = runCommandQuick('df', ['-B1', ROOT_DIR]).split('\n').pop() || '';
+    const parts = dfOut.trim().split(/\s+/);
+    diskTotalBytes = Number(parts[1]) || 0;
+    diskFreeBytes = Number(parts[3]) || 0;
+  } catch { /* ignore */ }
+
+  const cpus = os.cpus() || [];
+  const loadAvg = os.loadavg()[0] || 0;
+  const cpuUsagePct = cpus.length > 0 ? Math.min(100, Math.round((loadAvg / cpus.length) * 100)) : null;
+
+  return {
+    serverVersion: '2.0.0',
+    platform: isTermux ? 'termux' : os.platform(),
+    isTermux,
+    arch: os.arch(),
+    unameArch: runCommandQuick('uname', ['-m']) || os.arch(),
+    hostname: os.hostname(),
+    kernel: os.release(),
+    cpuModel: cpus[0]?.model || 'N/A',
+    cpuCores: cpus.length,
+    cpuUsagePct,
+    ramTotalBytes: os.totalmem(),
+    ramFreeBytes: os.freemem(),
+    diskTotalBytes,
+    diskFreeBytes,
+    uptimeSec: Math.round(os.uptime()),
+    storageRoot: ROOT_DIR,
+    tokenConfigured: Boolean(API_TOKEN),
+    kvmAvailable,
+    qemuAvailable: Boolean(activeQemu),
+    qemuArm64: Boolean(qemuArm),
+    qemuX86_64: Boolean(qemuX86),
+    qemuImgAvailable: Boolean(qemuImg),
+    qemuVersion,
+    accelerators: accels,
+    totalVms: state.vms.length,
+    runningVms: state.vms.filter((v) => v.status === 'RUNNING').length,
+    dependencies: getDependencies(),
+  };
+}
+
+function getDependencies() {
+  const isTermux = Boolean(process.env.TERMUX_VERSION) || fs.existsSync('/data/data/com.termux/files/usr');
+  const checks = [
+    { name: 'qemu-img', pkg: isTermux ? 'qemu-utils' : 'qemu-utils', required: true },
+    { name: 'qemu-system-aarch64', pkg: isTermux ? 'qemu-system-aarch64-headless' : 'qemu-system-arm', required: os.arch() === 'arm64' },
+    { name: 'qemu-system-x86_64', pkg: isTermux ? 'qemu-system-x86-64-headless' : 'qemu-system-x86', required: os.arch() === 'x64' },
+    { name: 'curl', pkg: 'curl', required: false },
+    { name: 'node', pkg: isTermux ? 'nodejs-lts' : 'nodejs', required: true },
+  ];
+  return checks.map((c) => {
+    const binPath = whichBinary(c.name);
+    return { name: c.name, package: c.pkg, required: c.required, installed: Boolean(binPath), path: binPath };
+  });
+}
+
+function createTask(type, title, totalSteps = 1) {
+  const task = {
+    id: crypto.randomUUID(),
+    type,
+    title,
+    status: 'RUNNING',
+    completedSteps: 0,
+    totalSteps,
+    progressPct: 0,
+    message: 'Starting...',
+    startedAt: nowIso(),
+    finishedAt: null,
+    logs: [`[${nowIso()}] Started: ${title}`],
+    error: null,
+  };
+  state.tasks = [task, ...state.tasks].slice(0, 60);
+  saveState();
+  broadcast({ type: 'task', task });
+  return task;
+}
+
+function updateTask(task, patch) {
+  Object.assign(task, patch);
+  if (patch.log) {
+    task.logs = [...(task.logs || []), `[${nowIso()}] ${patch.log}`].slice(-80);
+    delete task.log;
+  }
+  if (task.totalSteps > 0 && patch.progressPct === undefined) {
+    task.progressPct = Math.min(100, Math.round((task.completedSteps / task.totalSteps) * 100));
+  }
+  saveState();
+  broadcast({ type: 'task', task });
+}
+
+function allocatePort(base, field) {
+  const used = new Set(state.vms.map((v) => Number(v[field])).filter((n) => n > 0));
+  let port = base;
+  while (used.has(port) && port < base + 200) port += 1;
+  return port;
+}
+
+function findQemuBinary(arch) {
+  const lower = String(arch || '').toLowerCase();
+  if (lower.includes('x86') || lower.includes('amd64')) {
+    return whichBinary('qemu-system-x86_64');
+  }
+  return whichBinary('qemu-system-aarch64');
+}
+
+function findUefiFirmware(arch) {
+  const lower = String(arch || '').toLowerCase();
+  const isArm = lower.includes('arm') || lower.includes('aarch64');
+  const prefix = process.env.PREFIX || '/data/data/com.termux/files/usr';
+  const candidates = isArm
+    ? [
+        path.join(prefix, 'share/qemu/edk2-aarch64-code.fd'),
+        '/usr/share/AAVMF/AAVMF_CODE.fd',
+        '/usr/share/qemu-efi-aarch64/QEMU_EFI.fd',
+      ]
+    : [
+        path.join(prefix, 'share/qemu/edk2-x86_64-code.fd'),
+        '/usr/share/OVMF/OVMF_CODE.fd',
+      ];
+  return candidates.find((p) => fs.existsSync(p)) || null;
+}
+
+function sendQmpCommand(port, executeCmd) {
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection({ host: '127.0.0.1', port: Number(port) });
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        socket.destroy();
+        reject(new Error(`QMP timeout on port ${port}`));
+      }
+    }, 3000);
+    socket.on('error', (err) => {
+      clearTimeout(timer);
+      if (!settled) { settled = true; reject(err); }
+    });
+    socket.on('connect', () => {
+      socket.write(JSON.stringify({ execute: 'qmp_capabilities' }) + '\n');
+      setTimeout(() => {
+        socket.write(JSON.stringify({ execute: executeCmd }) + '\n');
+      }, 150);
+    });
+    socket.on('data', (chunk) => {
+      const text = chunk.toString('utf8');
+      if (text.includes('"return"')) {
+        clearTimeout(timer);
+        if (!settled) {
+          settled = true;
+          socket.end();
+          resolve(text.trim());
+        }
+      }
+    });
+  });
+}
+
+function downloadIsoStreaming(urlStr, filename, expectedSha256, allowAnyHttps = false) {
+  const parsed = new URL(urlStr);
+  if (parsed.protocol !== 'https:') {
+    throw new Error('Only HTTPS ISO downloads are permitted.');
+  }
+  if (!allowAnyHttps && !ALLOWED_ISO_HOSTS.has(parsed.hostname)) {
+    throw new Error(`Host '${parsed.hostname}' is not in the trusted OS mirror allowlist.`);
+  }
+  const safeName = safeId(filename, 'image.iso');
+  const destPath = path.join(DIRS.isos, safeName);
+  const partPath = destPath + '.part';
+  const task = createTask('DOWNLOAD_ISO', `Download ISO: ${safeName}`, 100);
+  const ctrl = { cancelled: false, req: null };
+  activeDownloads.set(task.id, ctrl);
+
+  const runFetch = (targetUrl, redirectsLeft = 5) => {
+    const u = new URL(targetUrl);
+    if (u.protocol !== 'https:') {
+      updateTask(task, { status: 'FAILED', error: 'Refused insecure HTTP redirect.', finishedAt: nowIso() });
+      activeDownloads.delete(task.id);
+      return;
+    }
+    const req = https.get(u, { headers: { 'User-Agent': 'MoonVM/2.0' } }, (res) => {
+      if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location && redirectsLeft > 0) {
+        res.resume();
+        const nextUrl = new URL(res.headers.location, u).toString();
+        runFetch(nextUrl, redirectsLeft - 1);
+        return;
+      }
+      if (res.statusCode !== 200) {
+        res.resume();
+        updateTask(task, { status: 'FAILED', error: `HTTP ${res.statusCode} downloading ISO`, finishedAt: nowIso() });
+        activeDownloads.delete(task.id);
+        return;
+      }
+
+      const total = Number(res.headers['content-length'] || 0);
+      let downloaded = 0;
+      const startMs = Date.now();
+      let lastReportMs = 0;
+      const hash = crypto.createHash('sha256');
+      const out = fs.createWriteStream(partPath);
+
+      res.on('data', (chunk) => {
+        if (ctrl.cancelled) {
+          req.destroy();
+          out.destroy();
+          try { fs.unlinkSync(partPath); } catch { /* ignore */ }
+          updateTask(task, { status: 'CANCELLED', message: 'Cancelled by user', finishedAt: nowIso() });
+          activeDownloads.delete(task.id);
+          return;
+        }
+        downloaded += chunk.length;
+        hash.update(chunk);
+        const now = Date.now();
+        if (now - lastReportMs > 400) {
+          lastReportMs = now;
+          const elapsedSec = Math.max(0.1, (now - startMs) / 1000);
+          const speed = Math.round(downloaded / elapsedSec);
+          const pct = total > 0 ? Math.min(99, Math.round((downloaded / total) * 100)) : 0;
+          const etaSec = total > 0 && speed > 0 ? Math.round((total - downloaded) / speed) : null;
+          updateTask(task, {
+            completedSteps: pct,
+            progressPct: pct,
+            bytesDone: downloaded,
+            bytesTotal: total,
+            speedBps: speed,
+            etaSec,
+            message: `${(downloaded / 1048576).toFixed(1)} MB` + (total > 0 ? ` / ${(total / 1048576).toFixed(1)} MB` : ''),
+          });
+        }
+      });
+
+      res.pipe(out);
+      out.on('finish', () => {
+        out.close(() => {
+          if (ctrl.cancelled) return;
+          const actualSha = hash.digest('hex');
+          if (expectedSha256 && expectedSha256.trim().length === 64 && actualSha.toLowerCase() !== expectedSha256.trim().toLowerCase()) {
+            try { fs.unlinkSync(partPath); } catch { /* ignore */ }
+            updateTask(task, {
+              status: 'FAILED',
+              error: `SHA-256 mismatch! Expected ${expectedSha256.slice(0, 12)}..., got ${actualSha.slice(0, 12)}...`,
+              finishedAt: nowIso(),
+              log: 'Checksum verification failed; removed corrupted file.',
+            });
+            activeDownloads.delete(task.id);
+            return;
+          }
+          fs.renameSync(partPath, destPath);
+          const record = {
+            filename: safeName,
+            path: destPath,
+            sizeBytes: downloaded,
+            sha256: actualSha,
+            sourceUrl: urlStr,
+            downloadedAt: nowIso(),
+          };
+          state.isos = [record, ...state.isos.filter((i) => i.filename !== safeName)];
+          updateTask(task, {
+            status: 'COMPLETED',
+            completedSteps: 100,
+            progressPct: 100,
+            message: `Saved ${safeName} (${(downloaded / 1048576).toFixed(1)} MB)`,
+            finishedAt: nowIso(),
+            log: `Verified SHA-256: ${actualSha}`,
+          });
+          broadcast({ type: 'iso', iso: record });
+          activeDownloads.delete(task.id);
+        });
+      });
+      out.on('error', (err) => {
+        updateTask(task, { status: 'FAILED', error: err.message, finishedAt: nowIso() });
+        activeDownloads.delete(task.id);
+      });
+    });
+    ctrl.req = req;
+    req.on('error', (err) => {
+      if (!ctrl.cancelled) {
+        updateTask(task, { status: 'FAILED', error: err.message, finishedAt: nowIso() });
+      }
+      activeDownloads.delete(task.id);
+    });
+  };
+
+  runFetch(urlStr);
+  return { taskId: task.id, filename: safeName, path: destPath };
+}
+
+function createDiskImage(diskPath, format, sizeGb) {
+  return new Promise((resolve, reject) => {
+    const qemuImg = whichBinary('qemu-img');
+    if (!qemuImg) {
+      return reject(new Error('qemu-img is not installed. Run Dependency Installer first.'));
+    }
+    const fmt = format === 'raw' ? 'raw' : 'qcow2';
+    const clampedGb = Math.max(1, Math.min(512, Number(sizeGb) || 16));
+    const child = spawn(qemuImg, ['create', '-f', fmt, diskPath, `${clampedGb}G`], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let errOut = '';
+    child.stderr.on('data', (d) => { errOut += d.toString(); });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code === 0) resolve({ diskPath, format: fmt, sizeGb: clampedGb });
+      else reject(new Error(errOut.trim() || `qemu-img exited with code ${code}`));
+    });
+  });
+}
+
+function buildQemuArgs(vm) {
+  const isArm = String(vm.architecture).toLowerCase().includes('arm') || String(vm.architecture).toLowerCase().includes('aarch64');
+  const args = ['-name', safeId(vm.name, 'moonvm-guest')];
+
+  let kvmOk = false;
+  try {
+    fs.accessSync('/dev/kvm', fs.constants.R_OK | fs.constants.W_OK);
+    kvmOk = true;
+  } catch { /* fallback TCG */ }
+
+  if (isArm) {
+    args.push('-machine', 'virt');
+    if (kvmOk && os.arch() === 'arm64') {
+      args.push('-enable-kvm', '-cpu', 'host');
+    } else {
+      args.push('-accel', 'tcg,thread=multi', '-cpu', 'cortex-a72');
+    }
+  } else {
+    if (kvmOk && os.arch() === 'x64') {
+      args.push('-enable-kvm', '-cpu', 'host');
+    } else {
+      args.push('-accel', 'tcg,thread=multi', '-cpu', 'max');
+    }
+  }
+
+  args.push('-m', `${Math.max(128, Math.min(16384, Number(vm.ramMb) || 1024))}M`);
+  args.push('-smp', String(Math.max(1, Math.min(16, Number(vm.cpuCores) || 2))));
+
+  if (vm.firmware === 'UEFI') {
+    const fw = findUefiFirmware(vm.architecture);
+    if (fw) args.push('-bios', fw);
+  }
+
+  args.push('-drive', `file=${vm.diskPath},format=${vm.diskFormat === 'raw' ? 'raw' : 'qcow2'},if=virtio,cache=writeback`);
+  if (vm.isoPath && fs.existsSync(vm.isoPath)) {
+    args.push('-cdrom', vm.isoPath);
+    args.push('-boot', 'order=dc');
+  } else {
+    args.push('-boot', 'order=c');
+  }
+
+  const fwd = vm.sshForwardPort ? `,hostfwd=tcp:127.0.0.1:${Number(vm.sshForwardPort)}-:22` : '';
+  args.push('-nic', `user,model=virtio-net-pci${fwd}`);
+
+  if (vm.headless) {
+    args.push('-display', 'none', '-nographic');
+  } else {
+    const displayNum = Math.max(0, Number(vm.vncPort) - 5900);
+    args.push('-vnc', `127.0.0.1:${displayNum}`);
+    args.push('-device', isArm ? 'virtio-gpu-pci' : 'virtio-vga');
+    args.push('-usb', '-device', 'usb-tablet');
+  }
+
+  args.push('-qmp', `tcp:127.0.0.1:${Number(vm.qmpPort)},server,nowait`);
+  return args;
+}
+
+async function startVm(vm) {
+  syncVmLiveStates();
+  if (vm.pid && isPidAlive(vm.pid)) {
+    throw new Error(`VM '${vm.name}' is already running (PID ${vm.pid}).`);
+  }
+  const bin = findQemuBinary(vm.architecture);
+  if (!bin) {
+    throw new Error(`QEMU binary for '${vm.architecture}' is missing. Install QEMU in Setup/Automation first.`);
+  }
+  if (!fs.existsSync(vm.diskPath)) {
+    throw new Error(`Virtual disk missing at ${vm.diskPath}`);
+  }
+  const availMb = Math.round(os.freemem() / 1048576);
+  if (Number(vm.ramMb) > availMb * 1.1) {
+    throw new Error(`Insufficient free RAM (${availMb} MB free, VM requests ${vm.ramMb} MB).`);
+  }
+
+  const logFile = path.join(DIRS.logs, `${safeId(vm.id)}.log`);
+  const outFd = fs.openSync(logFile, 'a');
+  const args = buildQemuArgs(vm);
+  appendLog('INFO', `Spawning ${path.basename(bin)} ${args.join(' ')}`, vm.id);
+
+  const child = spawn(bin, args, {
+    detached: true,
+    stdio: ['ignore', outFd, outFd],
+  });
+  child.unref();
+  runningChildren.set(vm.id, child);
+  vm.pid = child.pid;
+  vm.status = 'STARTING';
+  vm.startedAt = nowIso();
+  vm.logFile = logFile;
+  saveState();
+  broadcast({ type: 'vm', vm });
+
+  await new Promise((r) => setTimeout(r, 1200));
+  if (!isPidAlive(child.pid)) {
+    vm.status = 'ERROR';
+    vm.pid = null;
+    vm.startedAt = null;
+    saveState();
+    broadcast({ type: 'vm', vm });
+    const tail = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').slice(-500) : '';
+    throw new Error(`QEMU exited immediately. ${tail}`);
+  }
+
+  vm.status = 'RUNNING';
+  saveState();
+  broadcast({ type: 'vm', vm });
+  appendLog('INFO', `VM '${vm.name}' is RUNNING (PID ${vm.pid}, VNC :${vm.vncPort})`, vm.id);
+  return vm;
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    let raw = '';
+    req.on('data', (chunk) => {
+      raw += chunk;
+      if (raw.length > 1024 * 1024) {
+        req.destroy();
+        reject(new Error('Request body too large'));
+      }
+    });
+    req.on('end', () => {
+      if (!raw.trim()) return resolve({});
+      try {
+        resolve(JSON.parse(raw));
+      } catch {
+        reject(new Error('Invalid JSON payload'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function sendJson(res, status, payload) {
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+  });
+  res.end(body);
+}
+
+function isAuthorized(req, urlObj) {
+  if (urlObj.pathname === '/api/health') return true;
+  const auth = req.headers.authorization || '';
+  const bearer = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+  const qToken = urlObj.searchParams.get('token') || '';
+  const candidate = bearer || qToken;
+  if (!candidate || candidate.length !== API_TOKEN.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(candidate), Buffer.from(API_TOKEN));
+}
+
+function encodeWsText(text) {
+  const payload = Buffer.from(text, 'utf8');
+  const len = payload.length;
+  let header;
+  if (len < 126) {
+    header = Buffer.from([0x81, len]);
+  } else if (len < 65536) {
+    header = Buffer.alloc(4);
+    header[0] = 0x81;
+    header[1] = 126;
+    header.writeUInt16BE(len, 2);
+  } else {
+    header = Buffer.alloc(10);
+    header[0] = 0x81;
+    header[1] = 127;
+    header.writeBigUInt64BE(BigInt(len), 2);
+  }
+  return Buffer.concat([header, payload]);
+}
+
+function broadcast(obj) {
+  if (wsClients.size === 0) return;
+  const frame = encodeWsText(JSON.stringify(obj));
+  for (const sock of wsClients) {
+    try { sock.write(frame); } catch { wsClients.delete(sock); }
+  }
+}
+
+const server = http.createServer(async (req, res) => {
+  const urlObj = new URL(req.url || '/', `http://${BIND_HOST}:${BIND_PORT}`);
+  const p = urlObj.pathname;
+
+  if (!isAuthorized(req, urlObj)) {
+    return sendJson(res, 401, { error: 'Unauthorized: invalid or missing API token' });
+  }
+
+  try {
+    if (req.method === 'GET' && p === '/api/health') {
+      return sendJson(res, 200, { ok: true, server: 'moonvm-automation', version: '2.0.0', tokenRequired: true });
+    }
+
+    if (req.method === 'GET' && p === '/api/system') {
+      return sendJson(res, 200, collectSystemInfo());
+    }
+
+    if (req.method === 'GET' && p === '/api/system/dependencies') {
+      return sendJson(res, 200, { dependencies: getDependencies() });
+    }
+
+    if (req.method === 'POST' && p === '/api/system/dependencies') {
+      const isTermux = Boolean(process.env.TERMUX_VERSION) || fs.existsSync('/data/data/com.termux/files/usr');
+      const task = createTask('INSTALL_DEPS', 'Install QEMU & Dependencies', 2);
+      const pm = isTermux ? 'pkg' : 'apt-get';
+      const pkgs = isTermux
+        ? ['qemu-utils', 'qemu-system-aarch64-headless', 'qemu-system-x86-64-headless', 'curl']
+        : ['qemu-utils', 'qemu-system-x86', 'ovmf', 'curl'];
+      const child = spawn(pm, ['install', '-y', ...pkgs], { stdio: ['ignore', 'pipe', 'pipe'] });
+      child.stdout.on('data', (d) => updateTask(task, { log: d.toString().trim().slice(0, 200) }));
+      child.stderr.on('data', (d) => updateTask(task, { log: d.toString().trim().slice(0, 200) }));
+      child.on('close', (code) => {
+        if (code === 0) {
+          updateTask(task, { status: 'COMPLETED', completedSteps: 2, progressPct: 100, message: 'Dependencies installed', finishedAt: nowIso() });
+        } else {
+          updateTask(task, { status: 'FAILED', error: `${pm} exited with code ${code}`, finishedAt: nowIso() });
+        }
+      });
+      return sendJson(res, 202, { taskId: task.id });
+    }
+
+    if (req.method === 'GET' && p === '/api/isos') {
+      const files = fs.readdirSync(DIRS.isos)
+        .filter((f) => !f.endsWith('.part'))
+        .map((f) => {
+          const full = path.join(DIRS.isos, f);
+          const stat = fs.statSync(full);
+          const meta = state.isos.find((i) => i.filename === f) || {};
+          return { filename: f, path: full, sizeBytes: stat.size, sha256: meta.sha256 || null, downloadedAt: meta.downloadedAt || stat.mtime.toISOString() };
+        });
+      return sendJson(res, 200, { isos: files });
+    }
+
+    if (req.method === 'POST' && p === '/api/isos/download') {
+      const body = await readJsonBody(req);
+      if (!body.url || !body.filename) {
+        return sendJson(res, 400, { error: 'url and filename are required' });
+      }
+      const started = downloadIsoStreaming(body.url, body.filename, body.sha256 || null, Boolean(body.allowCustomHttps));
+      return sendJson(res, 202, started);
+    }
+
+    if (req.method === 'GET' && p === '/api/vms') {
+      syncVmLiveStates();
+      return sendJson(res, 200, { vms: state.vms });
+    }
+
+    if (req.method === 'POST' && p === '/api/vms/create') {
+      const body = await readJsonBody(req);
+      const name = String(body.name || '').trim();
+      if (!name) return sendJson(res, 400, { error: 'VM name is required' });
+      const id = 'vm_' + crypto.randomUUID().slice(0, 8);
+      const diskFormat = body.diskFormat === 'raw' ? 'raw' : 'qcow2';
+      const diskGb = Math.max(1, Math.min(512, Number(body.diskGb) || 16));
+      const diskPath = path.join(DIRS.disks, `${safeId(name)}_${id}.${diskFormat}`);
+
+      const task = createTask('CREATE_VM', `Create VM: ${name}`, body.autoStart ? 3 : 2);
+      updateTask(task, { completedSteps: 0, message: `Creating ${diskGb}G ${diskFormat.toUpperCase()} disk...` });
+      await createDiskImage(diskPath, diskFormat, diskGb);
+
+      const vm = {
+        id,
+        name,
+        osPreset: String(body.osPreset || 'Linux'),
+        architecture: String(body.architecture || (os.arch() === 'arm64' ? 'aarch64' : 'x86_64')),
+        cpuCores: Math.max(1, Math.min(16, Number(body.cpuCores) || 2)),
+        ramMb: Math.max(128, Math.min(16384, Number(body.ramMb) || 1024)),
+        diskPath,
+        diskFormat,
+        diskGb,
+        isoPath: body.isoPath && fs.existsSync(body.isoPath) ? body.isoPath : null,
+        firmware: body.firmware === 'BIOS' ? 'BIOS' : 'UEFI',
+        headless: Boolean(body.headless),
+        vncPort: allocatePort(5900, 'vncPort'),
+        qmpPort: allocatePort(4444, 'qmpPort'),
+        sshForwardPort: allocatePort(2222, 'sshForwardPort'),
+        status: 'STOPPED',
+        pid: null,
+        createdAt: nowIso(),
+        startedAt: null,
+        logFile: path.join(DIRS.logs, `${safeId(id)}.log`),
+      };
+      state.vms.push(vm);
+      saveState();
+      broadcast({ type: 'vm', vm });
+      updateTask(task, { completedSteps: body.autoStart ? 2 : 2, message: 'VM configured & disk created', log: `Disk ready: ${diskPath}` });
+
+      if (body.autoStart) {
+        await startVm(vm);
+        updateTask(task, { status: 'COMPLETED', completedSteps: 3, progressPct: 100, message: `VM '${name}' running`, finishedAt: nowIso() });
+      } else {
+        updateTask(task, { status: 'COMPLETED', progressPct: 100, finishedAt: nowIso() });
+      }
+      return sendJson(res, 201, { vm, taskId: task.id });
+    }
+
+    if (req.method === 'POST' && ['/api/vms/start', '/api/vms/stop', '/api/vms/pause', '/api/vms/resume', '/api/vms/restart', '/api/vms/delete', '/api/vms/eject-iso'].includes(p)) {
+      const body = await readJsonBody(req);
+      const vm = state.vms.find((v) => v.id === body.id);
+      if (!vm) return sendJson(res, 404, { error: 'VM not found' });
+
+      if (p === '/api/vms/start') {
+        const started = await startVm(vm);
+        return sendJson(res, 200, { vm: started });
+      }
+      if (p === '/api/vms/stop') {
+        if (vm.pid && isPidAlive(vm.pid)) {
+          process.kill(vm.pid, body.force ? 'SIGKILL' : 'SIGTERM');
+          appendLog('INFO', `Sent ${body.force ? 'SIGKILL' : 'SIGTERM'} to PID ${vm.pid}`, vm.id);
+        }
+        vm.status = 'STOPPED';
+        vm.pid = null;
+        vm.startedAt = null;
+        saveState();
+        broadcast({ type: 'vm', vm });
+        return sendJson(res, 200, { vm });
+      }
+      if (p === '/api/vms/pause') {
+        await sendQmpCommand(vm.qmpPort, 'stop');
+        vm.status = 'PAUSED';
+        saveState();
+        broadcast({ type: 'vm', vm });
+        return sendJson(res, 200, { vm });
+      }
+      if (p === '/api/vms/resume') {
+        await sendQmpCommand(vm.qmpPort, 'cont');
+        vm.status = 'RUNNING';
+        saveState();
+        broadcast({ type: 'vm', vm });
+        return sendJson(res, 200, { vm });
+      }
+      if (p === '/api/vms/restart') {
+        await sendQmpCommand(vm.qmpPort, 'system_reset');
+        return sendJson(res, 200, { vm });
+      }
+      if (p === '/api/vms/eject-iso') {
+        vm.isoPath = null;
+        saveState();
+        broadcast({ type: 'vm', vm });
+        return sendJson(res, 200, { vm });
+      }
+      if (p === '/api/vms/delete') {
+        if (vm.pid && isPidAlive(vm.pid)) {
+          return sendJson(res, 409, { error: 'Stop the VM before deleting it.' });
+        }
+        state.vms = state.vms.filter((v) => v.id !== vm.id);
+        if (body.deleteDisk && vm.diskPath && isInsideRoot(vm.diskPath) && fs.existsSync(vm.diskPath)) {
+          fs.unlinkSync(vm.diskPath);
+        }
+        saveState();
+        return sendJson(res, 200, { deleted: vm.id });
+      }
+    }
+
+    const consoleMatch = p.match(/^\/api\/vms\/([^/]+)\/console$/);
+    if (req.method === 'GET' && consoleMatch) {
+      const vm = state.vms.find((v) => v.id === consoleMatch[1]);
+      if (!vm) return sendJson(res, 404, { error: 'VM not found' });
+      return sendJson(res, 200, {
+        id: vm.id,
+        status: vm.status,
+        pid: vm.pid,
+        vncHost: '127.0.0.1',
+        vncPort: vm.vncPort,
+        vncDisplay: Math.max(0, vm.vncPort - 5900),
+        qmpPort: vm.qmpPort,
+        sshForwardPort: vm.sshForwardPort,
+      });
+    }
+
+    const logsMatch = p.match(/^\/api\/vms\/([^/]+)\/logs$/);
+    if (req.method === 'GET' && logsMatch) {
+      const vm = state.vms.find((v) => v.id === logsMatch[1]);
+      if (!vm) return sendJson(res, 404, { error: 'VM not found' });
+      const text = vm.logFile && fs.existsSync(vm.logFile) ? fs.readFileSync(vm.logFile, 'utf8').slice(-16000) : '';
+      return sendJson(res, 200, { id: vm.id, logs: text });
+    }
+
+    if (req.method === 'GET' && p === '/api/storage') {
+      const listDir = (dir) => fs.readdirSync(dir).map((name) => {
+        const full = path.join(dir, name);
+        const st = fs.statSync(full);
+        const inUseBy = state.vms.find((v) => v.diskPath === full || v.isoPath === full)?.name || null;
+        return { name, path: full, sizeBytes: st.size, modifiedAt: st.mtime.toISOString(), inUseBy };
+      });
+      return sendJson(res, 200, {
+        root: ROOT_DIR,
+        disks: listDir(DIRS.disks),
+        isos: listDir(DIRS.isos),
+        snapshots: listDir(DIRS.snapshots),
+        logs: listDir(DIRS.logs),
+        tmp: listDir(DIRS.tmp),
+      });
+    }
+
+    if (req.method === 'GET' && p === '/api/snapshots') {
+      const vmId = urlObj.searchParams.get('vmId');
+      const vm = state.vms.find((v) => v.id === vmId);
+      if (!vm || !fs.existsSync(vm.diskPath)) return sendJson(res, 200, { snapshots: [] });
+      const out = runCommandQuick(whichBinary('qemu-img') || 'qemu-img', ['snapshot', '-l', vm.diskPath]);
+      return sendJson(res, 200, { vmId: vm.id, raw: out });
+    }
+
+    if (req.method === 'POST' && p === '/api/snapshots') {
+      const body = await readJsonBody(req);
+      const vm = state.vms.find((v) => v.id === body.vmId);
+      if (!vm) return sendJson(res, 404, { error: 'VM not found' });
+      const snapName = safeId(body.name, 'snap');
+      const action = body.action === 'restore' ? '-a' : body.action === 'delete' ? '-d' : '-c';
+      const qemuImg = whichBinary('qemu-img');
+      if (!qemuImg) return sendJson(res, 500, { error: 'qemu-img missing' });
+      runCommandQuick(qemuImg, ['snapshot', action, snapName, vm.diskPath]);
+      return sendJson(res, 200, { ok: true, action: body.action || 'create', name: snapName });
+    }
+
+    if (req.method === 'GET' && p === '/api/network') {
+      return sendJson(res, 200, {
+        interfaces: os.networkInterfaces(),
+        vmPorts: state.vms.map((v) => ({ id: v.id, name: v.name, vncPort: v.vncPort, qmpPort: v.qmpPort, sshForwardPort: v.sshForwardPort })),
+      });
+    }
+
+    if (req.method === 'GET' && p === '/api/automation') {
+      return sendJson(res, 200, { tasks: state.tasks, activities: state.activities });
+    }
+
+    if (req.method === 'POST' && p === '/api/automation/cancel') {
+      const body = await readJsonBody(req);
+      const dl = activeDownloads.get(body.taskId);
+      if (dl) { dl.cancelled = true; dl.req?.destroy(); }
+      return sendJson(res, 200, { ok: Boolean(dl) });
+    }
+
+    return sendJson(res, 404, { error: `Unknown endpoint: ${req.method} ${p}` });
+  } catch (err) {
+    appendLog('ERROR', `${req.method} ${p}: ${err.message}`);
+    return sendJson(res, 500, { error: err.message || 'Internal server error' });
+  }
+});
+
+// Minimal RFC 6455 WebSocket upgrade handler (zero external deps)
+server.on('upgrade', (req, socket) => {
+  const urlObj = new URL(req.url || '/', `http://${BIND_HOST}:${BIND_PORT}`);
+  if (urlObj.pathname !== '/ws' || !isAuthorized(req, urlObj)) {
+    socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+    socket.destroy();
+    return;
+  }
+  const key = req.headers['sec-websocket-key'];
+  if (!key) { socket.destroy(); return; }
+  const accept = crypto.createHash('sha1').update(key + '258EAFA5-E914-47DA-95C5-C5AB0DC85B11').digest('base64');
+  socket.write(
+    'HTTP/1.1 101 Switching Protocols\r\n' +
+    'Upgrade: websocket\r\n' +
+    'Connection: Upgrade\r\n' +
+    `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
+  );
+  wsClients.add(socket);
+  socket.write(encodeWsText(JSON.stringify({ type: 'welcome', system: collectSystemInfo() })));
+  socket.on('close', () => wsClients.delete(socket));
+  socket.on('error', () => wsClients.delete(socket));
+});
+
+server.listen(BIND_PORT, BIND_HOST, () => {
+  appendLog('INFO', `MoonVM Automation Server listening on http://${BIND_HOST}:${BIND_PORT}`);
+  appendLog('INFO', `Token file: ${TOKEN_FILE}`);
+});

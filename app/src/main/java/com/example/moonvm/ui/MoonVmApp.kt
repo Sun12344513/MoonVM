@@ -1,0 +1,446 @@
+package com.example.moonvm.ui
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Album
+import androidx.compose.material.icons.outlined.Article
+import androidx.compose.material.icons.outlined.AutoMode
+import androidx.compose.material.icons.outlined.CloudDownload
+import androidx.compose.material.icons.outlined.Computer
+import androidx.compose.material.icons.outlined.Dashboard
+import androidx.compose.material.icons.outlined.DesktopWindows
+import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material.icons.outlined.HealthAndSafety
+import androidx.compose.material.icons.outlined.Lan
+import androidx.compose.material.icons.outlined.Menu
+import androidx.compose.material.icons.outlined.PhotoCamera
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Storage
+import androidx.compose.material.icons.outlined.Terminal
+import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalDrawerSheet
+import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationDrawerItem
+import androidx.compose.material3.NavigationDrawerItemDefaults
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberDrawerState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.credentials.CredentialManager
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.moonvm.auth.signOut
+import com.example.moonvm.model.UiState
+import com.example.moonvm.ui.screens.AutomationCenterScreen
+import com.example.moonvm.ui.screens.DashboardScreen
+import com.example.moonvm.ui.screens.DiagnosticsScreen
+import com.example.moonvm.ui.screens.ErrorCenterScreen
+import com.example.moonvm.ui.screens.FileManagerScreen
+import com.example.moonvm.ui.screens.IsoLibraryScreen
+import com.example.moonvm.ui.screens.NetworkScreen
+import com.example.moonvm.ui.screens.OsLibraryScreen
+import com.example.moonvm.ui.screens.RemoteDesktopScreen
+import com.example.moonvm.ui.screens.SettingsScreen
+import com.example.moonvm.ui.screens.SetupWizardScreen
+import com.example.moonvm.ui.screens.SnapshotsScreen
+import com.example.moonvm.ui.screens.SshTerminalScreen
+import com.example.moonvm.ui.screens.StorageScreen
+import com.example.moonvm.ui.screens.SystemLogsScreen
+import com.example.moonvm.ui.screens.VmDetailsScreen
+import com.example.moonvm.ui.screens.VmManagerScreen
+import com.example.moonvm.ui.screens.WelcomeInitScreen
+import com.example.moonvm.viewmodel.MoonVmViewModel
+import com.example.ui.theme.ElectricBlueContainer
+import com.example.ui.theme.GlassBorder
+import com.example.ui.theme.LuminousCyan
+import com.example.ui.theme.ObsidianCanvas
+import com.example.ui.theme.SlateSurface
+import com.example.ui.theme.StatusRunning
+import com.example.ui.theme.TextMuted
+import com.example.ui.theme.TextSecondary
+import kotlinx.coroutines.launch
+
+data class NavDest(
+    val route: String,
+    val label: String,
+    val icon: ImageVector,
+    val primary: Boolean = false
+)
+
+val MOONVM_DESTINATIONS = listOf(
+    NavDest("dashboard", "Dashboard", Icons.Outlined.Dashboard, primary = true),
+    NavDest("vms", "Virtual Machines", Icons.Outlined.Computer, primary = true),
+    NavDest("os_library", "OS Library", Icons.Outlined.CloudDownload),
+    NavDest("desktop", "Remote Display", Icons.Outlined.DesktopWindows, primary = true),
+    NavDest("ssh", "SSH Terminal", Icons.Outlined.Terminal, primary = true),
+    NavDest("files", "Files", Icons.Outlined.Folder, primary = true),
+    NavDest("storage", "Storage", Icons.Outlined.Storage),
+    NavDest("iso", "ISO Images", Icons.Outlined.Album),
+    NavDest("snapshots", "Snapshots", Icons.Outlined.PhotoCamera),
+    NavDest("network", "Network", Icons.Outlined.Lan),
+    NavDest("automation", "Automation", Icons.Outlined.AutoMode),
+    NavDest("diagnostics", "Diagnostics", Icons.Outlined.HealthAndSafety),
+    NavDest("errors", "Error Center", Icons.Outlined.ErrorOutline),
+    NavDest("settings", "Settings", Icons.Outlined.Settings),
+    NavDest("logs", "System Logs", Icons.Outlined.Article)
+)
+
+@Composable
+fun MoonVmWorkstation(
+    viewModel: MoonVmViewModel,
+    userEmail: String,
+    userName: String
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val credentialManager = remember { CredentialManager.create(context) }
+    val drawerState = rememberDrawerState(DrawerValue.Closed)
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    val toast by viewModel.toastMessage.collectAsStateWithLifecycle()
+    val prefsState by viewModel.prefsState.collectAsStateWithLifecycle()
+    val hostsState by viewModel.hostsState.collectAsStateWithLifecycle()
+    val showWizardOverride by viewModel.showWizardOverride.collectAsStateWithLifecycle()
+    val globalSearch by viewModel.globalSearch.collectAsStateWithLifecycle()
+
+    val selectedVmIdForDetails by viewModel.selectedVmIdForDetails.collectAsStateWithLifecycle()
+
+    var currentRoute by remember { mutableStateOf("dashboard") }
+    var desktopPrefillHost by remember { mutableStateOf<String?>(null) }
+    var desktopPrefillPort by remember { mutableStateOf<Int?>(null) }
+    var showSearchBar by remember { mutableStateOf(false) }
+
+    val localServerStatus by viewModel.localServerStatus.collectAsStateWithLifecycle()
+
+    LaunchedEffect(Unit) {
+        viewModel.checkLocalServer()
+    }
+
+    LaunchedEffect(toast) {
+        val msg = toast ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(msg)
+        viewModel.clearToast()
+    }
+
+    val prefs = (prefsState as? UiState.Success)?.data
+    val hosts = (hostsState as? UiState.Success)?.data ?: emptyList()
+    var useLegacyWizard by remember { mutableStateOf(false) }
+    val needsWizard = showWizardOverride || (prefsState is UiState.Success && prefs?.setupCompleted != true && hosts.isEmpty())
+
+    if (currentRoute != "dashboard" && !needsWizard) {
+        BackHandler { currentRoute = "dashboard" }
+    }
+
+    if (needsWizard) {
+        Scaffold(
+            containerColor = ObsidianCanvas,
+            snackbarHost = { SnackbarHost(snackbarHostState) },
+            contentWindowInsets = WindowInsets.statusBars
+        ) { innerPadding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+                    .windowInsetsPadding(WindowInsets.navigationBars)
+            ) {
+                if (useLegacyWizard) {
+                    SetupWizardScreen(
+                        viewModel = viewModel,
+                        userEmail = userEmail,
+                        onFinish = {
+                            useLegacyWizard = false
+                            currentRoute = "dashboard"
+                        }
+                    )
+                } else {
+                    WelcomeInitScreen(
+                        viewModel = viewModel,
+                        onContinueToOsLibrary = {
+                            viewModel.savePreferences((prefs ?: com.example.moonvm.model.WorkspacePrefs()).copy(setupCompleted = true))
+                            currentRoute = "os_library"
+                        },
+                        onContinueToDashboard = {
+                            viewModel.savePreferences((prefs ?: com.example.moonvm.model.WorkspacePrefs()).copy(setupCompleted = true))
+                            currentRoute = "dashboard"
+                        }
+                    )
+                }
+            }
+        }
+        return
+    }
+
+    val primaryDests = remember { MOONVM_DESTINATIONS.filter { it.primary } }
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize().background(ObsidianCanvas)) {
+        val isExpanded = maxWidth >= 720.dp
+
+        ModalNavigationDrawer(
+            drawerState = drawerState,
+            drawerContent = {
+                ModalDrawerSheet(
+                    drawerContainerColor = SlateSurface,
+                    drawerContentColor = MaterialTheme.colorScheme.onBackground
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .width(268.dp)
+                            .verticalScroll(rememberScrollState())
+                            .padding(vertical = 16.dp, horizontal = 12.dp)
+                    ) {
+                        Text("MOONVM", style = MaterialTheme.typography.headlineMedium, color = LuminousCyan)
+                        Text("Your Virtual Computer, Everywhere.", style = MaterialTheme.typography.bodySmall, color = TextMuted)
+                        Spacer(Modifier.height(14.dp))
+                        HorizontalDivider(color = GlassBorder)
+                        Spacer(Modifier.height(10.dp))
+                        MOONVM_DESTINATIONS.forEach { dest ->
+                            NavigationDrawerItem(
+                                label = { Text(dest.label) },
+                                selected = currentRoute == dest.route,
+                                icon = { Icon(dest.icon, contentDescription = null) },
+                                onClick = {
+                                    currentRoute = dest.route
+                                    scope.launch { drawerState.close() }
+                                },
+                                colors = NavigationDrawerItemDefaults.colors(
+                                    selectedContainerColor = ElectricBlueContainer,
+                                    selectedIconColor = LuminousCyan,
+                                    selectedTextColor = MaterialTheme.colorScheme.onBackground,
+                                    unselectedContainerColor = Color.Transparent
+                                ),
+                                modifier = Modifier.padding(vertical = 2.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        ) {
+            Scaffold(
+                containerColor = ObsidianCanvas,
+                snackbarHost = { SnackbarHost(snackbarHostState) },
+                topBar = {
+                    Surface(
+                        color = SlateSurface.copy(alpha = 0.96f),
+                        border = BorderStroke(0.dp, Color.Transparent),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.windowInsetsPadding(WindowInsets.statusBars)) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(56.dp)
+                                    .padding(horizontal = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    if (!isExpanded) {
+                                        IconButton(onClick = { scope.launch { drawerState.open() } }) {
+                                            Icon(Icons.Outlined.Menu, contentDescription = "Open navigation menu", tint = MaterialTheme.colorScheme.onBackground)
+                                        }
+                                    } else {
+                                        Spacer(Modifier.width(12.dp))
+                                    }
+                                    Column {
+                                        Text(
+                                            text = MOONVM_DESTINATIONS.firstOrNull { it.route == currentRoute }?.label ?: "MoonVM",
+                                            style = MaterialTheme.typography.titleLarge,
+                                            color = MaterialTheme.colorScheme.onBackground
+                                        )
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(6.dp)
+                                                    .background(
+                                                        if (localServerStatus.authorized) StatusRunning else TextMuted,
+                                                        RoundedCornerShape(50)
+                                                    )
+                                            )
+                                            Text(
+                                                text = if (localServerStatus.authorized) "Local API online • ${hosts.size} host(s)"
+                                                else "Local API offline • ${hosts.size} host(s)",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = TextSecondary
+                                            )
+                                        }
+                                    }
+                                }
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    IconButton(onClick = { showSearchBar = !showSearchBar }) {
+                                        Icon(Icons.Outlined.Search, contentDescription = "Toggle search", tint = LuminousCyan)
+                                    }
+                                    IconButton(onClick = { currentRoute = "settings" }) {
+                                        Icon(Icons.Outlined.Settings, contentDescription = "Settings", tint = TextSecondary)
+                                    }
+                                }
+                            }
+                            if (showSearchBar) {
+                                OutlinedTextField(
+                                    value = globalSearch,
+                                    onValueChange = { viewModel.setGlobalSearch(it) },
+                                    placeholder = { Text("Search VMs, hosts, ISOs...") },
+                                    singleLine = true,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                                )
+                            }
+                            HorizontalDivider(color = GlassBorder)
+                        }
+                    }
+                },
+                bottomBar = {
+                    if (!isExpanded) {
+                        NavigationBar(
+                            containerColor = SlateSurface,
+                            windowInsets = WindowInsets.navigationBars
+                        ) {
+                            primaryDests.forEach { dest ->
+                                val shortLabel = when (dest.route) {
+                                    "dashboard" -> "Home"
+                                    "vms" -> "VMs"
+                                    "desktop" -> "VNC"
+                                    "ssh" -> "SSH"
+                                    else -> "Files"
+                                }
+                                NavigationBarItem(
+                                    selected = currentRoute == dest.route,
+                                    onClick = { currentRoute = dest.route },
+                                    icon = { Icon(dest.icon, contentDescription = dest.label) },
+                                    label = { Text(shortLabel, style = MaterialTheme.typography.labelSmall) }
+                                )
+                            }
+                        }
+                    }
+                }
+            ) { innerPadding ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                ) {
+                    if (isExpanded) {
+                        NavigationRail(
+                            containerColor = SlateSurface,
+                            modifier = Modifier.fillMaxHeight().verticalScroll(rememberScrollState())
+                        ) {
+                            Spacer(Modifier.height(8.dp))
+                            MOONVM_DESTINATIONS.forEach { dest ->
+                                NavigationRailItem(
+                                    selected = currentRoute == dest.route,
+                                    onClick = { currentRoute = dest.route },
+                                    icon = { Icon(dest.icon, contentDescription = dest.label) },
+                                    label = { Text(dest.label.split(" ").first(), style = MaterialTheme.typography.labelSmall) }
+                                )
+                            }
+                        }
+                    }
+
+                    Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                        when (currentRoute) {
+                            "dashboard" -> DashboardScreen(viewModel) { currentRoute = it }
+                            "os_library" -> OsLibraryScreen(viewModel) { currentRoute = it }
+                            "vms" -> VmManagerScreen(
+                                viewModel = viewModel,
+                                onOpenDesktop = { vm ->
+                                    val host = hosts.firstOrNull { it.id == vm.hostId }
+                                    desktopPrefillHost = host?.address ?: "127.0.0.1"
+                                    desktopPrefillPort = vm.vncPort.toInt()
+                                    currentRoute = "desktop"
+                                },
+                                onOpenLocalDesktop = { port ->
+                                    desktopPrefillHost = "127.0.0.1"
+                                    desktopPrefillPort = port
+                                    currentRoute = "desktop"
+                                },
+                                onOpenDetails = { vm ->
+                                    viewModel.openVmDetails(vm.id)
+                                    currentRoute = "vm_details"
+                                }
+                            )
+                            "vm_details" -> VmDetailsScreen(
+                                viewModel = viewModel,
+                                vmId = selectedVmIdForDetails.orEmpty(),
+                                onBack = { currentRoute = "vms" },
+                                onOpenDesktop = { vm ->
+                                    val host = hosts.firstOrNull { it.id == vm.hostId }
+                                    desktopPrefillHost = host?.address ?: "127.0.0.1"
+                                    desktopPrefillPort = vm.vncPort.toInt()
+                                    currentRoute = "desktop"
+                                },
+                                onOpenSsh = { currentRoute = "ssh" }
+                            )
+                            "desktop" -> RemoteDesktopScreen(viewModel, desktopPrefillHost, desktopPrefillPort)
+                            "ssh" -> SshTerminalScreen(viewModel)
+                            "files" -> FileManagerScreen(viewModel)
+                            "storage" -> StorageScreen(viewModel)
+                            "iso" -> IsoLibraryScreen(viewModel)
+                            "snapshots" -> SnapshotsScreen(viewModel)
+                            "network" -> NetworkScreen(viewModel)
+                            "automation" -> AutomationCenterScreen(viewModel) { currentRoute = it }
+                            "diagnostics" -> DiagnosticsScreen(viewModel)
+                            "errors" -> ErrorCenterScreen(viewModel) { currentRoute = it }
+                            "logs" -> SystemLogsScreen(viewModel)
+                            "settings" -> SettingsScreen(
+                                viewModel = viewModel,
+                                userEmail = userEmail,
+                                userName = userName,
+                                onSignOut = {
+                                    signOut(credentialManager, scope)
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

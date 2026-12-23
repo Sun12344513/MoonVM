@@ -1,0 +1,258 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Default deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidStr(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isOptionalStr(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isValidTimestamp(val) {
+      return val is timestamp && val <= request.time;
+    }
+
+    function isValidHostProfile(data) {
+      return isValidStr(data.name, 1, 80) &&
+             data.adapter in ['TERMUX', 'LINUX', 'DOCKER'] &&
+             isValidStr(data.address, 1, 253) &&
+             data.sshPort is int && data.sshPort >= 1 && data.sshPort <= 65535 &&
+             isValidStr(data.username, 1, 64) &&
+             data.apiPort is int && data.apiPort >= 0 && data.apiPort <= 65535 &&
+             data.vncPortBase is int && data.vncPortBase >= 1 && data.vncPortBase <= 65535 &&
+             isValidStr(data.architecture, 1, 32) &&
+             data.authMethod in ['PASSWORD', 'KEY'] &&
+             isOptionalStr(data, 'notes', 500) &&
+             isOptionalStr(data, 'storageRoot', 300) &&
+             isOptionalStr(data, 'qemuBinary', 200) &&
+             (!('kvmAvailable' in data) || data.kvmAvailable is bool) &&
+             isOptionalStr(data, 'lastSeenSummary', 300);
+    }
+
+    function isValidVmConfig(data) {
+      return isValidStr(data.hostId, 1, 128) &&
+             isValidStr(data.name, 1, 80) &&
+             isValidStr(data.osPreset, 1, 64) &&
+             isValidStr(data.architecture, 1, 32) &&
+             data.cpuCores is int && data.cpuCores >= 1 && data.cpuCores <= 64 &&
+             data.ramMb is int && data.ramMb >= 64 && data.ramMb <= 65536 &&
+             isValidStr(data.diskPath, 1, 512) &&
+             data.diskFormat in ['QCOW2', 'RAW'] &&
+             isOptionalStr(data, 'isoPath', 512) &&
+             isValidStr(data.bootOrder, 1, 32) &&
+             data.firmware in ['BIOS', 'UEFI'] &&
+             data.networkMode in ['USER', 'BRIDGE', 'TAP', 'ISOLATED'] &&
+             isOptionalStr(data, 'portForwards', 500) &&
+             isValidStr(data.displayAdapter, 1, 32) &&
+             data.vncPort is int && data.vncPort >= 5900 && data.vncPort <= 65535 &&
+             data.qmpPort is int && data.qmpPort >= 0 && data.qmpPort <= 65535 &&
+             data.headless is bool &&
+             data.lowMemoryMode is bool &&
+             data.audioEnabled is bool &&
+             data.usbTablet is bool &&
+             data.status in ['STOPPED', 'RUNNING', 'PAUSED', 'STARTING', 'ERROR'] &&
+             isOptionalStr(data, 'notes', 500);
+    }
+
+    function isValidVirtualDisk(data) {
+      return isValidStr(data.hostId, 1, 128) &&
+             isValidStr(data.name, 1, 120) &&
+             isValidStr(data.path, 1, 512) &&
+             data.format in ['QCOW2', 'RAW'] &&
+             data.capacityGb is int && data.capacityGb >= 1 && data.capacityGb <= 4096 &&
+             data.actualBytes is int && data.actualBytes >= 0 &&
+             isOptionalStr(data, 'backingFile', 512) &&
+             isOptionalStr(data, 'attachedVmId', 128) &&
+             isValidStr(data.health, 1, 64);
+    }
+
+    function isValidIsoImage(data) {
+      return isValidStr(data.hostId, 1, 128) &&
+             isValidStr(data.filename, 1, 160) &&
+             isValidStr(data.path, 1, 512) &&
+             data.sizeBytes is int && data.sizeBytes >= 0 &&
+             isValidStr(data.architecture, 1, 32) &&
+             isOptionalStr(data, 'attachedVmId', 128) &&
+             isOptionalStr(data, 'sha256', 128);
+    }
+
+    function isValidVmSnapshot(data) {
+      return isValidStr(data.vmId, 1, 128) &&
+             isOptionalStr(data, 'hostId', 128) &&
+             isValidStr(data.name, 1, 80) &&
+             isValidStr(data.description, 0, 500) &&
+             isValidStr(data.sizeNote, 0, 64);
+    }
+
+    function isValidSshBookmark(data) {
+      return isValidStr(data.label, 1, 80) &&
+             isValidStr(data.host, 1, 253) &&
+             data.port is int && data.port >= 1 && data.port <= 65535 &&
+             isValidStr(data.username, 1, 64) &&
+             data.authMethod in ['PASSWORD', 'KEY'] &&
+             data.timeoutSec is int && data.timeoutSec >= 3 && data.timeoutSec <= 120 &&
+             isOptionalStr(data, 'hostId', 128) &&
+             isOptionalStr(data, 'secretRefId', 128);
+    }
+
+    function isValidWorkspacePrefs(data) {
+      return data.setupCompleted is bool &&
+             data.defaultScaling in ['FIT', 'ORIGINAL', 'STRETCH'] &&
+             data.terminalFontSp is int && data.terminalFontSp >= 9 && data.terminalFontSp <= 24 &&
+             data.lowMemoryWarnMb is int && data.lowMemoryWarnMb >= 128 && data.lowMemoryWarnMb <= 8192 &&
+             data.logRetentionLines is int && data.logRetentionLines >= 100 && data.logRetentionLines <= 10000 &&
+             data.defaultAdapter in ['TERMUX', 'LINUX', 'DOCKER'] &&
+             isOptionalStr(data, 'defaultHostId', 128) &&
+             isOptionalStr(data, 'safTreeUri', 512);
+    }
+
+    match /users/{userId} {
+
+      match /hosts/{hostId} {
+        allow get: if isOwner(userId) && isValidId(hostId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(hostId) &&
+          incoming().keys().hasAll(['name', 'adapter', 'address', 'sshPort', 'username', 'apiPort', 'vncPortBase', 'architecture', 'authMethod', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['name', 'adapter', 'address', 'sshPort', 'username', 'apiPort', 'vncPortBase', 'architecture', 'authMethod', 'notes', 'storageRoot', 'qemuBinary', 'kvmAvailable', 'lastSeenSummary', 'createdAt', 'updatedAt']) &&
+          isValidTimestamp(incoming().createdAt) &&
+          isValidTimestamp(incoming().updatedAt) &&
+          isValidHostProfile(incoming());
+        allow update: if isOwner(userId) && isValidId(hostId) &&
+          isValidHostProfile(incoming()) &&
+          incoming().createdAt == existing().createdAt &&
+          isValidTimestamp(incoming().updatedAt) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'adapter', 'address', 'sshPort', 'username', 'apiPort', 'vncPortBase', 'architecture', 'authMethod', 'notes', 'storageRoot', 'qemuBinary', 'kvmAvailable', 'lastSeenSummary', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(hostId);
+      }
+
+      match /vms/{vmId} {
+        allow get: if isOwner(userId) && isValidId(vmId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(vmId) &&
+          incoming().keys().hasAll(['hostId', 'name', 'osPreset', 'architecture', 'cpuCores', 'ramMb', 'diskPath', 'diskFormat', 'bootOrder', 'firmware', 'networkMode', 'displayAdapter', 'vncPort', 'qmpPort', 'headless', 'lowMemoryMode', 'audioEnabled', 'usbTablet', 'status', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['hostId', 'name', 'osPreset', 'architecture', 'cpuCores', 'ramMb', 'diskPath', 'diskFormat', 'isoPath', 'bootOrder', 'firmware', 'networkMode', 'portForwards', 'displayAdapter', 'vncPort', 'qmpPort', 'headless', 'lowMemoryMode', 'audioEnabled', 'usbTablet', 'status', 'notes', 'createdAt', 'updatedAt']) &&
+          isValidTimestamp(incoming().createdAt) &&
+          isValidTimestamp(incoming().updatedAt) &&
+          isValidVmConfig(incoming());
+        allow update: if isOwner(userId) && isValidId(vmId) &&
+          isValidVmConfig(incoming()) &&
+          incoming().createdAt == existing().createdAt &&
+          isValidTimestamp(incoming().updatedAt) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['hostId', 'name', 'osPreset', 'architecture', 'cpuCores', 'ramMb', 'diskPath', 'diskFormat', 'isoPath', 'bootOrder', 'firmware', 'networkMode', 'portForwards', 'displayAdapter', 'vncPort', 'qmpPort', 'headless', 'lowMemoryMode', 'audioEnabled', 'usbTablet', 'status', 'notes', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(vmId);
+      }
+
+      match /disks/{diskId} {
+        allow get: if isOwner(userId) && isValidId(diskId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(diskId) &&
+          incoming().keys().hasAll(['hostId', 'name', 'path', 'format', 'capacityGb', 'actualBytes', 'health', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['hostId', 'name', 'path', 'format', 'capacityGb', 'actualBytes', 'backingFile', 'attachedVmId', 'health', 'createdAt', 'updatedAt']) &&
+          isValidTimestamp(incoming().createdAt) &&
+          isValidTimestamp(incoming().updatedAt) &&
+          isValidVirtualDisk(incoming());
+        allow update: if isOwner(userId) && isValidId(diskId) &&
+          isValidVirtualDisk(incoming()) &&
+          incoming().createdAt == existing().createdAt &&
+          isValidTimestamp(incoming().updatedAt) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['hostId', 'name', 'path', 'format', 'capacityGb', 'actualBytes', 'backingFile', 'attachedVmId', 'health', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(diskId);
+      }
+
+      match /isos/{isoId} {
+        allow get: if isOwner(userId) && isValidId(isoId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(isoId) &&
+          incoming().keys().hasAll(['hostId', 'filename', 'path', 'sizeBytes', 'architecture', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['hostId', 'filename', 'path', 'sizeBytes', 'architecture', 'attachedVmId', 'sha256', 'createdAt', 'updatedAt']) &&
+          isValidTimestamp(incoming().createdAt) &&
+          isValidTimestamp(incoming().updatedAt) &&
+          isValidIsoImage(incoming());
+        allow update: if isOwner(userId) && isValidId(isoId) &&
+          isValidIsoImage(incoming()) &&
+          incoming().createdAt == existing().createdAt &&
+          isValidTimestamp(incoming().updatedAt) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['hostId', 'filename', 'path', 'sizeBytes', 'architecture', 'attachedVmId', 'sha256', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(isoId);
+      }
+
+      match /snapshots/{snapshotId} {
+        allow get: if isOwner(userId) && isValidId(snapshotId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(snapshotId) &&
+          incoming().keys().hasAll(['vmId', 'name', 'description', 'sizeNote', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['vmId', 'hostId', 'name', 'description', 'sizeNote', 'createdAt', 'updatedAt']) &&
+          isValidTimestamp(incoming().createdAt) &&
+          isValidTimestamp(incoming().updatedAt) &&
+          isValidVmSnapshot(incoming());
+        allow update: if isOwner(userId) && isValidId(snapshotId) &&
+          isValidVmSnapshot(incoming()) &&
+          incoming().createdAt == existing().createdAt &&
+          isValidTimestamp(incoming().updatedAt) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['vmId', 'hostId', 'name', 'description', 'sizeNote', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(snapshotId);
+      }
+
+      match /sshBookmarks/{bookmarkId} {
+        allow get: if isOwner(userId) && isValidId(bookmarkId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(bookmarkId) &&
+          incoming().keys().hasAll(['label', 'host', 'port', 'username', 'authMethod', 'timeoutSec', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['label', 'host', 'port', 'username', 'authMethod', 'timeoutSec', 'hostId', 'secretRefId', 'createdAt', 'updatedAt']) &&
+          isValidTimestamp(incoming().createdAt) &&
+          isValidTimestamp(incoming().updatedAt) &&
+          isValidSshBookmark(incoming());
+        allow update: if isOwner(userId) && isValidId(bookmarkId) &&
+          isValidSshBookmark(incoming()) &&
+          incoming().createdAt == existing().createdAt &&
+          isValidTimestamp(incoming().updatedAt) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['label', 'host', 'port', 'username', 'authMethod', 'timeoutSec', 'hostId', 'secretRefId', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(bookmarkId);
+      }
+
+      match /preferences/{prefId} {
+        allow get: if isOwner(userId) && isValidId(prefId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(prefId) &&
+          incoming().keys().hasAll(['setupCompleted', 'defaultScaling', 'terminalFontSp', 'lowMemoryWarnMb', 'logRetentionLines', 'defaultAdapter', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['setupCompleted', 'defaultScaling', 'terminalFontSp', 'lowMemoryWarnMb', 'logRetentionLines', 'defaultAdapter', 'defaultHostId', 'safTreeUri', 'createdAt', 'updatedAt']) &&
+          isValidTimestamp(incoming().createdAt) &&
+          isValidTimestamp(incoming().updatedAt) &&
+          isValidWorkspacePrefs(incoming());
+        allow update: if isOwner(userId) && isValidId(prefId) &&
+          isValidWorkspacePrefs(incoming()) &&
+          incoming().createdAt == existing().createdAt &&
+          isValidTimestamp(incoming().updatedAt) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['setupCompleted', 'defaultScaling', 'terminalFontSp', 'lowMemoryWarnMb', 'logRetentionLines', 'defaultAdapter', 'defaultHostId', 'safTreeUri', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(prefId);
+      }
+    }
+  }
+}

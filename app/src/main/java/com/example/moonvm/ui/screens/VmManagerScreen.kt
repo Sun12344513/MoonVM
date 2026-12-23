@@ -1,0 +1,652 @@
+package com.example.moonvm.ui.screens
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Code
+import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.DesktopWindows
+import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.Eject
+import androidx.compose.material.icons.outlined.Pause
+import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.PowerSettingsNew
+import androidx.compose.material.icons.outlined.RestartAlt
+import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.outlined.Stop
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.moonvm.localapi.LocalVmRecord
+import com.example.moonvm.model.DiskFormat
+import com.example.moonvm.model.FirmwareType
+import com.example.moonvm.model.HostProfile
+import com.example.moonvm.model.NetworkMode
+import com.example.moonvm.model.UiState
+import com.example.moonvm.model.VmConfig
+import com.example.moonvm.model.VmStatus
+import com.example.moonvm.qemu.QemuCommands
+import com.example.moonvm.ui.components.EmptyWorkstationState
+import com.example.moonvm.ui.components.GlassCard
+import com.example.moonvm.ui.components.SectionHeader
+import com.example.moonvm.ui.components.VmStatusPill
+import com.example.moonvm.ui.components.copyToClipboard
+import com.example.moonvm.ui.components.shareText
+import com.example.moonvm.viewmodel.MoonVmViewModel
+import com.example.ui.theme.ElectricBlue
+import com.example.ui.theme.GlassBorder
+import com.example.ui.theme.JetBrainsMonoFamily
+import com.example.ui.theme.LuminousCyan
+import com.example.ui.theme.StatusError
+import com.example.ui.theme.StatusRunning
+import com.example.ui.theme.StatusWarning
+import com.example.ui.theme.TerminalBackground
+import com.example.ui.theme.TextMuted
+import com.example.ui.theme.TextSecondary
+
+@Composable
+fun VmManagerScreen(
+    viewModel: MoonVmViewModel,
+    onOpenDesktop: (VmConfig) -> Unit,
+    onOpenLocalDesktop: (Int) -> Unit = {},
+    onOpenDetails: (VmConfig) -> Unit = {}
+) {
+    val context = LocalContext.current
+    val vmsState by viewModel.vmsState.collectAsStateWithLifecycle()
+    val hostsState by viewModel.hostsState.collectAsStateWithLifecycle()
+    val localVms by viewModel.localVms.collectAsStateWithLifecycle()
+    val searchQuery by viewModel.globalSearch.collectAsStateWithLifecycle()
+
+    val hosts = (hostsState as? UiState.Success)?.data ?: emptyList()
+    val allVms = (vmsState as? UiState.Success)?.data ?: emptyList()
+    val vms = if (searchQuery.isBlank()) allVms else allVms.filter {
+        it.name.contains(searchQuery, true) || it.osPreset.contains(searchQuery, true)
+    }
+    val filteredLocalVms = if (searchQuery.isBlank()) localVms else localVms.filter {
+        it.name.contains(searchQuery, true) || it.osPreset.contains(searchQuery, true)
+    }
+
+    var editingVm by remember { mutableStateOf<VmConfig?>(null) }
+    var showCreateDialog by remember { mutableStateOf(false) }
+    var previewVm by remember { mutableStateOf<VmConfig?>(null) }
+    var confirmDeleteVm by remember { mutableStateOf<VmConfig?>(null) }
+    var confirmForceStopVm by remember { mutableStateOf<VmConfig?>(null) }
+    var confirmDeleteLocalVm by remember { mutableStateOf<LocalVmRecord?>(null) }
+
+    Scaffold(
+        containerColor = Color.Transparent,
+        floatingActionButton = {
+            FloatingActionButton(
+                onClick = { showCreateDialog = true },
+                containerColor = ElectricBlue,
+                contentColor = Color.White,
+                modifier = Modifier.testTag("create_vm_fab")
+            ) {
+                Icon(Icons.Outlined.Add, contentDescription = "Create virtual machine")
+            }
+        }
+    ) { innerPadding ->
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .padding(horizontal = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            item {
+                Spacer(Modifier.height(12.dp))
+                SectionHeader(
+                    title = "Virtual Machines",
+                    subtitle = "Safe structured QEMU configurations & lifecycle controls"
+                )
+            }
+
+            if (filteredLocalVms.isNotEmpty()) {
+                item {
+                    Text(
+                        "Local Termux VMs (${filteredLocalVms.size})",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = LuminousCyan
+                    )
+                }
+                items(filteredLocalVms, key = { "local_${it.id}" }) { lvm ->
+                    val statusEnum = runCatching { VmStatus.valueOf(lvm.status) }.getOrDefault(VmStatus.STOPPED)
+                    GlassCard(modifier = Modifier.fillMaxWidth(), borderColor = LuminousCyan.copy(alpha = 0.35f)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(lvm.name, style = MaterialTheme.typography.titleMedium)
+                                Text(
+                                    "${lvm.osPreset} • ${lvm.architecture} • Local API",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TextSecondary
+                                )
+                            }
+                            VmStatusPill(statusEnum)
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "${lvm.cpuCores} vCPU | ${lvm.ramMb} MB RAM | ${lvm.diskGb} GB | VNC :${lvm.vncPort} | PID ${lvm.pid ?: "N/A"}",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
+                            color = LuminousCyan
+                        )
+                        if (!lvm.isoPath.isNullOrBlank()) {
+                            Text(
+                                "ISO: ${lvm.isoPath}",
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
+                                color = TextMuted,
+                                maxLines = 1
+                            )
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = { viewModel.localVmAction("/api/vms/start", lvm.id) },
+                                colors = ButtonDefaults.buttonColors(containerColor = StatusRunning),
+                                modifier = Modifier.height(48.dp)
+                            ) {
+                                Icon(Icons.Outlined.PlayArrow, null, Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Start")
+                            }
+                            OutlinedButton(onClick = { viewModel.localVmAction("/api/vms/stop", lvm.id) }, modifier = Modifier.height(48.dp)) {
+                                Icon(Icons.Outlined.Stop, null, Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Stop")
+                            }
+                            OutlinedButton(onClick = { viewModel.localVmAction("/api/vms/pause", lvm.id) }, modifier = Modifier.height(48.dp)) {
+                                Icon(Icons.Outlined.Pause, null, Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Pause")
+                            }
+                            OutlinedButton(onClick = { viewModel.localVmAction("/api/vms/resume", lvm.id) }, modifier = Modifier.height(48.dp)) {
+                                Text("Resume")
+                            }
+                            OutlinedButton(onClick = { viewModel.localVmAction("/api/vms/restart", lvm.id) }, modifier = Modifier.height(48.dp)) {
+                                Icon(Icons.Outlined.RestartAlt, null, Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Restart")
+                            }
+                            OutlinedButton(onClick = { viewModel.localVmAction("/api/vms/stop", lvm.id, force = true) }, modifier = Modifier.height(48.dp)) {
+                                Icon(Icons.Outlined.PowerSettingsNew, null, tint = StatusError, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Force Off", color = StatusError)
+                            }
+                            if (!lvm.isoPath.isNullOrBlank()) {
+                                OutlinedButton(onClick = { viewModel.localVmAction("/api/vms/eject-iso", lvm.id) }, modifier = Modifier.height(48.dp)) {
+                                    Icon(Icons.Outlined.Eject, null, Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Eject ISO")
+                                }
+                            }
+                            OutlinedButton(onClick = { onOpenLocalDesktop(lvm.vncPort) }, modifier = Modifier.height(48.dp)) {
+                                Icon(Icons.Outlined.DesktopWindows, null, tint = LuminousCyan, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Desktop", color = LuminousCyan)
+                            }
+                            IconButton(onClick = { confirmDeleteLocalVm = lvm }) {
+                                Icon(Icons.Outlined.DeleteOutline, contentDescription = "Delete local VM", tint = StatusError)
+                            }
+                        }
+                    }
+                }
+                item {
+                    Spacer(Modifier.height(4.dp))
+                    Text("Synced Host VMs (${vms.size})", style = MaterialTheme.typography.titleSmall, color = TextSecondary)
+                }
+            }
+
+            if (hosts.isEmpty() && filteredLocalVms.isEmpty()) {
+                item {
+                    EmptyWorkstationState(
+                        icon = Icons.Outlined.Code,
+                        title = "No VMs Yet",
+                        description = "Initialize the local Termux Automation Server and use OS Library for 1-click installs, or add an SSH host profile on the Dashboard."
+                    )
+                }
+            } else if (vms.isEmpty() && filteredLocalVms.isEmpty()) {
+                item {
+                    EmptyWorkstationState(
+                        icon = Icons.Outlined.DesktopWindows,
+                        title = "No Virtual Machines",
+                        description = "Tap + to configure your first ARM64 or x86_64 QEMU virtual machine."
+                    )
+                }
+            } else {
+                items(vms, key = { it.id }) { vm ->
+                    val host = hosts.firstOrNull { it.id == vm.hostId } ?: hosts.firstOrNull()
+                    GlassCard(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(vm.name, style = MaterialTheme.typography.titleMedium)
+                                Text(
+                                    "${vm.osPreset} • ${vm.architecture} • ${host?.name ?: "No host"}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TextSecondary
+                                )
+                            }
+                            VmStatusPill(vm.statusEnum())
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            "${vm.cpuCores} vCPU  |  ${vm.ramMb} MB RAM  |  ${vm.diskFormat}  |  ${vm.firmware}  |  VNC :${vm.vncPort}",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
+                            color = LuminousCyan
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "Disk: ${vm.diskPath}" + (if (!vm.isoPath.isNullOrBlank()) "\nISO: ${vm.isoPath}" else ""),
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
+                            color = TextMuted,
+                            maxLines = 2
+                        )
+                        Spacer(Modifier.height(12.dp))
+
+                        // Lifecycle Controls Row
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            if (host != null) {
+                                Button(
+                                    onClick = { viewModel.executeVmAction(vm, host, "START") },
+                                    colors = ButtonDefaults.buttonColors(containerColor = StatusRunning),
+                                    modifier = Modifier.height(48.dp)
+                                ) {
+                                    Icon(Icons.Outlined.PlayArrow, null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Start")
+                                }
+                                OutlinedButton(onClick = { viewModel.executeVmAction(vm, host, "STOP") }, modifier = Modifier.height(48.dp)) {
+                                    Icon(Icons.Outlined.Stop, null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Stop")
+                                }
+                                OutlinedButton(onClick = { viewModel.executeVmAction(vm, host, "PAUSE") }, modifier = Modifier.height(48.dp)) {
+                                    Icon(Icons.Outlined.Pause, null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Pause")
+                                }
+                                OutlinedButton(onClick = { viewModel.executeVmAction(vm, host, "RESUME") }, modifier = Modifier.height(48.dp)) {
+                                    Text("Resume")
+                                }
+                                OutlinedButton(onClick = { viewModel.executeVmAction(vm, host, "RESTART") }, modifier = Modifier.height(48.dp)) {
+                                    Icon(Icons.Outlined.RestartAlt, null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Restart")
+                                }
+                                OutlinedButton(onClick = { confirmForceStopVm = vm }, modifier = Modifier.height(48.dp)) {
+                                    Icon(Icons.Outlined.PowerSettingsNew, null, tint = StatusError, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Force Off", color = StatusError)
+                                }
+                            }
+                            OutlinedButton(onClick = { onOpenDesktop(vm) }, modifier = Modifier.height(48.dp)) {
+                                Icon(Icons.Outlined.DesktopWindows, null, tint = LuminousCyan, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Desktop", color = LuminousCyan)
+                            }
+                            OutlinedButton(onClick = { onOpenDetails(vm) }, modifier = Modifier.height(48.dp)) {
+                                Text("Details")
+                            }
+                        }
+
+                        Spacer(Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End
+                        ) {
+                            IconButton(onClick = { previewVm = vm }) {
+                                Icon(Icons.Outlined.Code, contentDescription = "Inspect QEMU command", tint = LuminousCyan)
+                            }
+                            IconButton(onClick = { viewModel.cloneVm(vm) }) {
+                                Icon(Icons.Outlined.ContentCopy, contentDescription = "Clone VM", tint = TextSecondary)
+                            }
+                            IconButton(onClick = {
+                                val exportJson = """
+                                    {
+                                      "name": "${vm.name}",
+                                      "osPreset": "${vm.osPreset}",
+                                      "architecture": "${vm.architecture}",
+                                      "cpuCores": ${vm.cpuCores},
+                                      "ramMb": ${vm.ramMb},
+                                      "diskPath": "${vm.diskPath}",
+                                      "diskFormat": "${vm.diskFormat}",
+                                      "firmware": "${vm.firmware}",
+                                      "networkMode": "${vm.networkMode}",
+                                      "vncPort": ${vm.vncPort}
+                                    }
+                                """.trimIndent()
+                                shareText(context, "MoonVM Config: ${vm.name}", exportJson)
+                            }) {
+                                Icon(Icons.Outlined.Share, contentDescription = "Export VM config", tint = TextSecondary)
+                            }
+                            IconButton(onClick = { editingVm = vm }) {
+                                Icon(Icons.Outlined.Edit, contentDescription = "Edit VM", tint = TextSecondary)
+                            }
+                            IconButton(onClick = { confirmDeleteVm = vm }) {
+                                Icon(Icons.Outlined.DeleteOutline, contentDescription = "Delete VM", tint = StatusError)
+                            }
+                        }
+                    }
+                }
+            }
+            item { Spacer(Modifier.height(80.dp)) }
+        }
+    }
+
+    if (showCreateDialog || editingVm != null) {
+        VmEditorDialog(
+            hosts = hosts,
+            initial = editingVm,
+            onValidate = { draft -> viewModel.validateVmResources(draft, allVms, editingVm?.id) },
+            onDismiss = { showCreateDialog = false; editingVm = null },
+            onSave = { vm ->
+                viewModel.saveVm(vm, editingVm?.id)
+                showCreateDialog = false
+                editingVm = null
+            }
+        )
+    }
+
+    previewVm?.let { vm ->
+        val host = hosts.firstOrNull { it.id == vm.hostId } ?: hosts.firstOrNull()
+        val cmd = if (host != null) {
+            QemuCommands.adapterFor(host.adapterEnum()).buildStartCommand(vm, host)
+        } else "No host assigned"
+        AlertDialog(
+            onDismissRequest = { previewVm = null },
+            title = { Text("QEMU Command: ${vm.name}") },
+            text = {
+                Surface(shape = RoundedCornerShape(10.dp), color = TerminalBackground, border = BorderStroke(1.dp, GlassBorder)) {
+                    Text(
+                        cmd,
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
+                        color = LuminousCyan,
+                        modifier = Modifier.padding(12.dp)
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    copyToClipboard(context, "QEMU Cmd", cmd)
+                    viewModel.notify("Copied QEMU command")
+                    previewVm = null
+                }) { Text("Copy") }
+            },
+            dismissButton = { TextButton(onClick = { previewVm = null }) { Text("Close") } }
+        )
+    }
+
+    confirmDeleteVm?.let { vm ->
+        AlertDialog(
+            onDismissRequest = { confirmDeleteVm = null },
+            title = { Text("Delete VM Configuration?") },
+            text = { Text("Removes '${vm.name}' from MoonVM. Disk image files on the host are NOT deleted automatically.") },
+            confirmButton = {
+                Button(
+                    onClick = { viewModel.deleteVm(vm.id); confirmDeleteVm = null },
+                    colors = ButtonDefaults.buttonColors(containerColor = StatusError)
+                ) { Text("Delete Config") }
+            },
+            dismissButton = { TextButton(onClick = { confirmDeleteVm = null }) { Text("Cancel") } }
+        )
+    }
+
+    confirmForceStopVm?.let { vm ->
+        val host = hosts.firstOrNull { it.id == vm.hostId }
+        AlertDialog(
+            onDismissRequest = { confirmForceStopVm = null },
+            title = { Text("Force Shutdown '${vm.name}'?") },
+            text = { Text("Sends SIGKILL immediately. Unsaved guest OS data may be lost. Prefer graceful Stop first.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (host != null) viewModel.executeVmAction(vm, host, "FORCE_STOP")
+                        confirmForceStopVm = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = StatusError)
+                ) { Text("Force Off") }
+            },
+            dismissButton = { TextButton(onClick = { confirmForceStopVm = null }) { Text("Cancel") } }
+        )
+    }
+
+    confirmDeleteLocalVm?.let { lvm ->
+        AlertDialog(
+            onDismissRequest = { confirmDeleteLocalVm = null },
+            title = { Text("Delete Local VM '${lvm.name}'?") },
+            text = { Text("Choose whether to remove only the VM record or also delete its QCOW2 disk image (${lvm.diskPath}).") },
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = {
+                        viewModel.localVmAction("/api/vms/delete", lvm.id, deleteDisk = false)
+                        confirmDeleteLocalVm = null
+                    }) { Text("Keep Disk") }
+                    Button(
+                        onClick = {
+                            viewModel.localVmAction("/api/vms/delete", lvm.id, deleteDisk = true)
+                            confirmDeleteLocalVm = null
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = StatusError)
+                    ) { Text("Delete All") }
+                }
+            },
+            dismissButton = { TextButton(onClick = { confirmDeleteLocalVm = null }) { Text("Cancel") } }
+        )
+    }
+}
+
+@Composable
+private fun VmEditorDialog(
+    hosts: List<HostProfile>,
+    initial: VmConfig?,
+    onValidate: (VmConfig) -> List<String>,
+    onDismiss: () -> Unit,
+    onSave: (VmConfig) -> Unit
+) {
+    var selectedHostId by remember { mutableStateOf(initial?.hostId ?: hosts.firstOrNull()?.id.orEmpty()) }
+    var name by remember { mutableStateOf(initial?.name ?: "Debian ARM64") }
+    var osPreset by remember { mutableStateOf(initial?.osPreset ?: "Debian 12") }
+    var arch by remember { mutableStateOf(initial?.architecture ?: "aarch64") }
+    var cpus by remember { mutableStateOf((initial?.cpuCores ?: 2L).toString()) }
+    var ramMb by remember { mutableStateOf((initial?.ramMb ?: 1024L).toString()) }
+    var diskPath by remember { mutableStateOf(initial?.diskPath ?: "~/MoonVM/VirtualDisks/debian.qcow2") }
+    var diskFormat by remember { mutableStateOf(initial?.diskFormatEnum() ?: DiskFormat.QCOW2) }
+    var isoPath by remember { mutableStateOf(initial?.isoPath ?: "") }
+    var firmware by remember { mutableStateOf(initial?.firmwareEnum() ?: FirmwareType.UEFI) }
+    var networkMode by remember { mutableStateOf(initial?.networkModeEnum() ?: NetworkMode.USER) }
+    var portForwards by remember { mutableStateOf(initial?.portForwards ?: "2222:22") }
+    var displayAdapter by remember { mutableStateOf(initial?.displayAdapter ?: "virtio-gpu-pci") }
+    var vncPort by remember { mutableStateOf((initial?.vncPort ?: 5900L).toString()) }
+    var qmpPort by remember { mutableStateOf((initial?.qmpPort ?: 4444L).toString()) }
+    var headless by remember { mutableStateOf(initial?.headless ?: false) }
+    var lowMem by remember { mutableStateOf(initial?.lowMemoryMode ?: true) }
+    var usbTablet by remember { mutableStateOf(initial?.usbTablet ?: true) }
+    var audio by remember { mutableStateOf(initial?.audioEnabled ?: false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (initial == null) "Create Virtual Machine" else "Edit VM") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (hosts.isNotEmpty()) {
+                    Text("Target Host", style = MaterialTheme.typography.labelMedium, color = TextSecondary)
+                    Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        hosts.forEach { h ->
+                            FilterChip(selected = selectedHostId == h.id, onClick = { selectedHostId = h.id }, label = { Text(h.name) })
+                        }
+                    }
+                }
+                OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("VM Name") }, singleLine = true)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(value = osPreset, onValueChange = { osPreset = it }, label = { Text("OS Preset") }, singleLine = true, modifier = Modifier.weight(1f))
+                    OutlinedTextField(value = arch, onValueChange = { arch = it }, label = { Text("Arch") }, singleLine = true, modifier = Modifier.weight(1f))
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(value = cpus, onValueChange = { cpus = it.filter(Char::isDigit) }, label = { Text("vCPU") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true, modifier = Modifier.weight(1f))
+                    OutlinedTextField(value = ramMb, onValueChange = { ramMb = it.filter(Char::isDigit) }, label = { Text("RAM (MB)") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true, modifier = Modifier.weight(1f))
+                }
+                OutlinedTextField(value = diskPath, onValueChange = { diskPath = it }, label = { Text("Virtual Disk Path") }, singleLine = true)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    DiskFormat.entries.forEach { f ->
+                        FilterChip(selected = diskFormat == f, onClick = { diskFormat = f }, label = { Text(f.label) })
+                    }
+                    FirmwareType.entries.forEach { fw ->
+                        FilterChip(selected = firmware == fw, onClick = { firmware = fw }, label = { Text(fw.name) })
+                    }
+                }
+                OutlinedTextField(value = isoPath, onValueChange = { isoPath = it }, label = { Text("ISO Image Path (optional)") }, singleLine = true)
+                Text("Networking", style = MaterialTheme.typography.labelMedium, color = TextSecondary)
+                Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    NetworkMode.entries.forEach { nm ->
+                        FilterChip(selected = networkMode == nm, onClick = { networkMode = nm }, label = { Text(nm.name) })
+                    }
+                }
+                OutlinedTextField(value = portForwards, onValueChange = { portForwards = it }, label = { Text("Port Forwards (host:guest,...)") }, singleLine = true)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(value = vncPort, onValueChange = { vncPort = it.filter(Char::isDigit) }, label = { Text("VNC Port") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true, modifier = Modifier.weight(1f))
+                    OutlinedTextField(value = qmpPort, onValueChange = { qmpPort = it.filter(Char::isDigit) }, label = { Text("QMP Port") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true, modifier = Modifier.weight(1f))
+                }
+                OutlinedTextField(value = displayAdapter, onValueChange = { displayAdapter = it }, label = { Text("Display Adapter") }, singleLine = true)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("Headless Mode (No VNC)", style = MaterialTheme.typography.bodySmall)
+                    Switch(checked = headless, onCheckedChange = { headless = it })
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("Low-Memory Mobile Mode", style = MaterialTheme.typography.bodySmall)
+                    Switch(checked = lowMem, onCheckedChange = { lowMem = it })
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("USB Tablet (Absolute Mouse)", style = MaterialTheme.typography.bodySmall)
+                    Switch(checked = usbTablet, onCheckedChange = { usbTablet = it })
+                }
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("Audio Device (Linux hosts)", style = MaterialTheme.typography.bodySmall)
+                    Switch(checked = audio, onCheckedChange = { audio = it })
+                }
+                val previewDraft = VmConfig(
+                    id = initial?.id ?: "",
+                    hostId = selectedHostId,
+                    name = name.trim(),
+                    osPreset = osPreset.trim().ifEmpty { "Linux" },
+                    architecture = arch.trim().ifEmpty { "aarch64" },
+                    cpuCores = (cpus.toLongOrNull() ?: 2L).coerceIn(1L, 64L),
+                    ramMb = (ramMb.toLongOrNull() ?: 1024L).coerceIn(64L, 65536L),
+                    diskPath = diskPath.trim(),
+                    diskFormat = diskFormat.name,
+                    isoPath = isoPath.trim().ifEmpty { null },
+                    firmware = firmware.name,
+                    networkMode = networkMode.name,
+                    portForwards = portForwards.trim().ifEmpty { null },
+                    displayAdapter = displayAdapter.trim().ifEmpty { "virtio-gpu-pci" },
+                    vncPort = (vncPort.toLongOrNull() ?: 5900L).coerceIn(5900L, 65535L),
+                    qmpPort = (qmpPort.toLongOrNull() ?: 4444L).coerceIn(0L, 65535L),
+                    headless = headless,
+                    lowMemoryMode = lowMem,
+                    audioEnabled = audio,
+                    usbTablet = usbTablet
+                )
+                val warnings = onValidate(previewDraft)
+                if (warnings.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text("Pre-flight Warnings:", style = MaterialTheme.typography.labelSmall, color = StatusWarning)
+                        warnings.forEach { w ->
+                            Text("• $w", style = MaterialTheme.typography.bodySmall, color = StatusWarning)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = name.isNotBlank() && selectedHostId.isNotBlank() && diskPath.isNotBlank(),
+                onClick = {
+                    onSave(
+                        VmConfig(
+                            id = initial?.id ?: "",
+                            hostId = selectedHostId,
+                            name = name.trim(),
+                            osPreset = osPreset.trim().ifEmpty { "Linux" },
+                            architecture = arch.trim().ifEmpty { "aarch64" },
+                            cpuCores = (cpus.toLongOrNull() ?: 2L).coerceIn(1L, 64L),
+                            ramMb = (ramMb.toLongOrNull() ?: 1024L).coerceIn(64L, 65536L),
+                            diskPath = diskPath.trim(),
+                            diskFormat = diskFormat.name,
+                            isoPath = isoPath.trim().ifEmpty { null },
+                            bootOrder = initial?.bootOrder ?: "dc",
+                            firmware = firmware.name,
+                            networkMode = networkMode.name,
+                            portForwards = portForwards.trim().ifEmpty { null },
+                            displayAdapter = displayAdapter.trim().ifEmpty { "virtio-gpu-pci" },
+                            vncPort = (vncPort.toLongOrNull() ?: 5900L).coerceIn(5900L, 65535L),
+                            qmpPort = (qmpPort.toLongOrNull() ?: 4444L).coerceIn(0L, 65535L),
+                            headless = headless,
+                            lowMemoryMode = lowMem,
+                            audioEnabled = audio,
+                            usbTablet = usbTablet,
+                            status = initial?.status ?: "STOPPED"
+                        )
+                    )
+                }
+            ) { Text("Save VM") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+    )
+}

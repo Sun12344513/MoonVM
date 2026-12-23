@@ -1,0 +1,6 @@
+{
+  "name": "MoonVM",
+  "description": "Self-hosted QEMU virtual computer workstation for Android with live VNC desktop, multi-session SSH terminal, Host/Guest SFTP file manager, VM/disk/ISO/snapshot tools, live telemetry, and Termux/Linux/Docker scripts.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

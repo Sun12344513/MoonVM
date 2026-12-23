@@ -1,0 +1,156 @@
+{
+  "entities": {
+    "HostProfile": {
+      "title": "HostProfile",
+      "description": "Self-hosted QEMU target host metadata (credentials stored locally in Android Keystore, never in Firestore).",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "description": "Display name of host (1-80 chars)." },
+        "adapter": { "type": "string", "enum": ["TERMUX", "LINUX", "DOCKER"] },
+        "address": { "type": "string", "description": "Hostname or IP address (e.g. 127.0.0.1)." },
+        "sshPort": { "type": "integer", "description": "SSH port (1-65535)." },
+        "username": { "type": "string", "description": "SSH username." },
+        "apiPort": { "type": "integer", "description": "Optional MoonVM companion API port (0 if unused)." },
+        "vncPortBase": { "type": "integer", "description": "Base VNC TCP port (default 5900)." },
+        "architecture": { "type": "string", "description": "Detected or configured CPU architecture." },
+        "authMethod": { "type": "string", "enum": ["PASSWORD", "KEY"] },
+        "notes": { "type": "string" },
+        "storageRoot": { "type": "string" },
+        "qemuBinary": { "type": "string" },
+        "kvmAvailable": { "type": "boolean" },
+        "lastSeenSummary": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Must be written with FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Must be written with FieldValue.serverTimestamp()." }
+      },
+      "required": ["name", "adapter", "address", "sshPort", "username", "apiPort", "vncPortBase", "architecture", "authMethod", "createdAt", "updatedAt"]
+    },
+    "VmConfig": {
+      "title": "VmConfig",
+      "description": "Typed, safe QEMU virtual machine configuration.",
+      "type": "object",
+      "properties": {
+        "hostId": { "type": "string" },
+        "name": { "type": "string" },
+        "osPreset": { "type": "string" },
+        "architecture": { "type": "string" },
+        "cpuCores": { "type": "integer" },
+        "ramMb": { "type": "integer" },
+        "diskPath": { "type": "string" },
+        "diskFormat": { "type": "string", "enum": ["QCOW2", "RAW"] },
+        "isoPath": { "type": "string" },
+        "bootOrder": { "type": "string" },
+        "firmware": { "type": "string", "enum": ["BIOS", "UEFI"] },
+        "networkMode": { "type": "string", "enum": ["USER", "BRIDGE", "TAP", "ISOLATED"] },
+        "portForwards": { "type": "string" },
+        "displayAdapter": { "type": "string" },
+        "vncPort": { "type": "integer" },
+        "qmpPort": { "type": "integer" },
+        "headless": { "type": "boolean" },
+        "lowMemoryMode": { "type": "boolean" },
+        "audioEnabled": { "type": "boolean" },
+        "usbTablet": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["STOPPED", "RUNNING", "PAUSED", "STARTING", "ERROR"] },
+        "notes": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["hostId", "name", "osPreset", "architecture", "cpuCores", "ramMb", "diskPath", "diskFormat", "bootOrder", "firmware", "networkMode", "displayAdapter", "vncPort", "qmpPort", "headless", "lowMemoryMode", "audioEnabled", "usbTablet", "status", "createdAt", "updatedAt"]
+    },
+    "VirtualDisk": {
+      "title": "VirtualDisk",
+      "description": "Metadata for QCOW2/RAW virtual disk images managed on a host.",
+      "type": "object",
+      "properties": {
+        "hostId": { "type": "string" },
+        "name": { "type": "string" },
+        "path": { "type": "string" },
+        "format": { "type": "string", "enum": ["QCOW2", "RAW"] },
+        "capacityGb": { "type": "integer" },
+        "actualBytes": { "type": "integer" },
+        "backingFile": { "type": "string" },
+        "attachedVmId": { "type": "string" },
+        "health": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["hostId", "name", "path", "format", "capacityGb", "actualBytes", "health", "createdAt", "updatedAt"]
+    },
+    "IsoImage": {
+      "title": "IsoImage",
+      "description": "ISO library entry metadata.",
+      "type": "object",
+      "properties": {
+        "hostId": { "type": "string" },
+        "filename": { "type": "string" },
+        "path": { "type": "string" },
+        "sizeBytes": { "type": "integer" },
+        "architecture": { "type": "string" },
+        "attachedVmId": { "type": "string" },
+        "sha256": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["hostId", "filename", "path", "sizeBytes", "architecture", "createdAt", "updatedAt"]
+    },
+    "VmSnapshot": {
+      "title": "VmSnapshot",
+      "description": "QEMU VM snapshot metadata.",
+      "type": "object",
+      "properties": {
+        "vmId": { "type": "string" },
+        "hostId": { "type": "string" },
+        "name": { "type": "string" },
+        "description": { "type": "string" },
+        "sizeNote": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["vmId", "name", "description", "sizeNote", "createdAt", "updatedAt"]
+    },
+    "SshBookmark": {
+      "title": "SshBookmark",
+      "description": "SSH session bookmark metadata (secrets stored strictly in local Android Keystore).",
+      "type": "object",
+      "properties": {
+        "label": { "type": "string" },
+        "host": { "type": "string" },
+        "port": { "type": "integer" },
+        "username": { "type": "string" },
+        "authMethod": { "type": "string", "enum": ["PASSWORD", "KEY"] },
+        "timeoutSec": { "type": "integer" },
+        "hostId": { "type": "string" },
+        "secretRefId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["label", "host", "port", "username", "authMethod", "timeoutSec", "createdAt", "updatedAt"]
+    },
+    "WorkspacePrefs": {
+      "title": "WorkspacePrefs",
+      "description": "User workspace preferences synced across devices.",
+      "type": "object",
+      "properties": {
+        "setupCompleted": { "type": "boolean" },
+        "defaultScaling": { "type": "string", "enum": ["FIT", "ORIGINAL", "STRETCH"] },
+        "terminalFontSp": { "type": "integer" },
+        "lowMemoryWarnMb": { "type": "integer" },
+        "logRetentionLines": { "type": "integer" },
+        "defaultAdapter": { "type": "string", "enum": ["TERMUX", "LINUX", "DOCKER"] },
+        "defaultHostId": { "type": "string" },
+        "safTreeUri": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["setupCompleted", "defaultScaling", "terminalFontSp", "lowMemoryWarnMb", "logRetentionLines", "defaultAdapter", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/hosts/{hostId}": { "schema": "HostProfile", "description": "User-scoped self-hosted QEMU host profiles." },
+    "/users/{userId}/vms/{vmId}": { "schema": "VmConfig", "description": "User-scoped VM configurations." },
+    "/users/{userId}/disks/{diskId}": { "schema": "VirtualDisk", "description": "User-scoped virtual disk metadata." },
+    "/users/{userId}/isos/{isoId}": { "schema": "IsoImage", "description": "User-scoped ISO library entries." },
+    "/users/{userId}/snapshots/{snapshotId}": { "schema": "VmSnapshot", "description": "User-scoped VM snapshot records." },
+    "/users/{userId}/sshBookmarks/{bookmarkId}": { "schema": "SshBookmark", "description": "User-scoped SSH bookmarks (no secrets)." },
+    "/users/{userId}/preferences/{prefId}": { "schema": "WorkspacePrefs", "description": "User workspace preferences." }
+  }
+}

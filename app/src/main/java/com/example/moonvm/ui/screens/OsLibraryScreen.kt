@@ -1,0 +1,268 @@
+package com.example.moonvm.ui.screens
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.CloudDownload
+import androidx.compose.material.icons.outlined.Memory
+import androidx.compose.material.icons.outlined.WarningAmber
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.moonvm.localapi.OsCatalog
+import com.example.moonvm.localapi.OsCatalogEntry
+import com.example.moonvm.localapi.OsFamily
+import com.example.moonvm.monitor.DeviceTelemetry
+import com.example.moonvm.ui.components.GlassCard
+import com.example.moonvm.ui.components.SectionHeader
+import com.example.moonvm.ui.components.StatusPill
+import com.example.moonvm.viewmodel.MoonVmViewModel
+import com.example.ui.theme.ElectricBlue
+import com.example.ui.theme.GlassBorder
+import com.example.ui.theme.JetBrainsMonoFamily
+import com.example.ui.theme.LuminousCyan
+import com.example.ui.theme.StatusError
+import com.example.ui.theme.StatusRunning
+import com.example.ui.theme.StatusRunningContainer
+import com.example.ui.theme.StatusWarning
+import com.example.ui.theme.StatusWarningContainer
+import com.example.ui.theme.TextMuted
+import com.example.ui.theme.TextSecondary
+
+@Composable
+fun OsLibraryScreen(
+    viewModel: MoonVmViewModel,
+    onNavigate: (String) -> Unit
+) {
+    val serverStatus by viewModel.localServerStatus.collectAsStateWithLifecycle()
+    val sysInfo by viewModel.localSystemInfo.collectAsStateWithLifecycle()
+    val localTasks by viewModel.localTasks.collectAsStateWithLifecycle()
+    val localTel by viewModel.localTelemetry.collectAsStateWithLifecycle()
+
+    val hostArch = sysInfo?.arch ?: localTel.arch
+    var familyFilter by remember { mutableStateOf("ALL") }
+    var archOnlyNative by remember { mutableStateOf(false) }
+    var selectedEntry by remember { mutableStateOf<OsCatalogEntry?>(null) }
+
+    val catalog = remember(familyFilter, archOnlyNative, hostArch) {
+        OsCatalog.compatibleWith(hostArch, includeSlowEmulation = !archOnlyNative)
+            .filter { familyFilter == "ALL" || it.family.name == familyFilter }
+    }
+
+    val activeDownloads = localTasks.filter { it.type == "DOWNLOAD_ISO" && it.status == "RUNNING" }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize().padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            SectionHeader(
+                title = "OS Library",
+                subtitle = "Choose Linux or Windows — MoonVM downloads ISO, creates QCOW2 & configures QEMU"
+            )
+        }
+
+        if (!serverStatus.authorized) {
+            item {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = StatusWarningContainer,
+                    border = BorderStroke(1.dp, StatusWarning.copy(alpha = 0.5f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Icon(Icons.Outlined.WarningAmber, null, tint = StatusWarning)
+                            Text("Local Automation Server Offline", style = MaterialTheme.typography.titleSmall, color = StatusWarning)
+                        }
+                        Text(
+                            "Start & connect MoonVM's Termux Automation Server (127.0.0.1:7788) to automatically download ISOs and create local QCOW2 virtual machines.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary
+                        )
+                        OutlinedButton(onClick = { viewModel.setShowWizard(true) }, modifier = Modifier.height(48.dp)) {
+                            Text("Open Initialization")
+                        }
+                    }
+                }
+            }
+        }
+
+        if (activeDownloads.isNotEmpty()) {
+            item {
+                GlassCard(Modifier.fillMaxWidth()) {
+                    Text("Active ISO Downloads (${activeDownloads.size})", style = MaterialTheme.typography.titleSmall, color = LuminousCyan)
+                    Spacer(Modifier.height(6.dp))
+                    activeDownloads.forEach { t ->
+                        Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+                            Text("${t.title} — ${t.progressPct}%", style = MaterialTheme.typography.labelSmall)
+                            LinearProgressIndicator(
+                                progress = { (t.progressPct / 100f).coerceIn(0f, 1f) },
+                                modifier = Modifier.fillMaxWidth().height(5.dp),
+                                color = LuminousCyan
+                            )
+                            Text(
+                                "${t.message} • ${DeviceTelemetry.formatBytes(t.speedBps)}/s" +
+                                    (t.etaSec?.let { " • ETA ${it}s" } ?: ""),
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
+                                color = TextMuted
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilterChip(selected = familyFilter == "ALL", onClick = { familyFilter = "ALL" }, label = { Text("All (${OsCatalog.entries.size})") })
+                FilterChip(selected = familyFilter == OsFamily.LINUX.name, onClick = { familyFilter = OsFamily.LINUX.name }, label = { Text("Linux") })
+                FilterChip(selected = familyFilter == OsFamily.WINDOWS.name, onClick = { familyFilter = OsFamily.WINDOWS.name }, label = { Text("Windows") })
+                FilterChip(selected = archOnlyNative, onClick = { archOnlyNative = !archOnlyNative }, label = { Text("Native Arch Only") })
+            }
+        }
+
+        items(catalog, key = { it.id }) { entry ->
+            val isArmHost = hostArch.lowercase().contains("arm") || hostArch.lowercase().contains("aarch64")
+            val isNative = (isArmHost && entry.architecture == "aarch64") || (!isArmHost && entry.architecture == "x86_64")
+            GlassCard(Modifier.fillMaxWidth()) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(entry.name, style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "${entry.family.label} • ${entry.architecture} • min ${entry.minRamMb} MB RAM • ${entry.minDiskGb} GB disk",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
+                            color = LuminousCyan
+                        )
+                    }
+                    StatusPill(
+                        label = if (isNative) "NATIVE" else "TCG EMU",
+                        dotColor = if (isNative) StatusRunning else StatusWarning,
+                        containerColor = if (isNative) StatusRunningContainer else StatusWarningContainer
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                Text(entry.installNote, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = { selectedEntry = entry },
+                        colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue),
+                        modifier = Modifier.height(48.dp)
+                    ) {
+                        Icon(Icons.Outlined.CloudDownload, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (entry.requiresUserSuppliedIso) "Configure (BYO ISO)" else "Create & Auto-Install")
+                    }
+                }
+            }
+        }
+        item { Spacer(Modifier.height(16.dp)) }
+    }
+
+    selectedEntry?.let { entry ->
+        var vmName by remember(entry.id) { mutableStateOf(entry.name.replace(" ", "-").take(24)) }
+        var ramMb by remember(entry.id) { mutableStateOf(entry.recommendedRamMb.toString()) }
+        var cpuCores by remember(entry.id) { mutableStateOf("2") }
+        var diskGb by remember(entry.id) { mutableStateOf(entry.minDiskGb.toString()) }
+        var customUrl by remember(entry.id) { mutableStateOf("") }
+
+        val availRamMb = ((sysInfo?.ramFreeBytes ?: localTel.ramAvailableBytes ?: 0L) / 1048576L)
+        val reqRam = ramMb.toIntOrNull() ?: entry.recommendedRamMb
+        val ramWarn = availRamMb > 0L && reqRam > availRamMb
+
+        AlertDialog(
+            onDismissRequest = { selectedEntry = null },
+            title = { Text("Create ${entry.name} VM") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(value = vmName, onValueChange = { vmName = it }, label = { Text("VM Name") }, singleLine = true)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(value = cpuCores, onValueChange = { cpuCores = it.filter(Char::isDigit) }, label = { Text("vCPU") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true, modifier = Modifier.weight(1f))
+                        OutlinedTextField(value = ramMb, onValueChange = { ramMb = it.filter(Char::isDigit) }, label = { Text("RAM (MB)") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true, modifier = Modifier.weight(1f))
+                    }
+                    OutlinedTextField(value = diskGb, onValueChange = { diskGb = it.filter(Char::isDigit) }, label = { Text("QCOW2 Disk (GB)") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true)
+                    if (entry.requiresUserSuppliedIso) {
+                        OutlinedTextField(
+                            value = customUrl,
+                            onValueChange = { customUrl = it },
+                            label = { Text("Official HTTPS ISO URL") },
+                            placeholder = { Text("https://...") },
+                            singleLine = true
+                        )
+                    }
+                    if (ramWarn) {
+                        Text(
+                            "Warning: Requested $reqRam MB exceeds available RAM ($availRamMb MB).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = StatusError
+                        )
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Icon(Icons.Outlined.Memory, null, tint = LuminousCyan, modifier = Modifier.size(16.dp))
+                        Text("Step pipeline: Download ISO → SHA-256 → Create QCOW2 → Attach & Boot", style = MaterialTheme.typography.labelSmall, color = TextMuted)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = vmName.isNotBlank() && (!entry.requiresUserSuppliedIso || customUrl.startsWith("https://")),
+                    onClick = {
+                        viewModel.startOsAutoInstall(
+                            entry = entry,
+                            vmName = vmName,
+                            cpuCores = (cpuCores.toIntOrNull() ?: 2).coerceIn(1, 16),
+                            ramMb = reqRam.coerceIn(256, 16384),
+                            diskGb = (diskGb.toIntOrNull() ?: entry.minDiskGb).coerceIn(4, 256),
+                            customUrl = customUrl.takeIf { it.isNotBlank() }
+                        )
+                        selectedEntry = null
+                        onNavigate("automation")
+                    }
+                ) { Text("Create VM") }
+            },
+            dismissButton = { TextButton(onClick = { selectedEntry = null }) { Text("Cancel") } }
+        )
+    }
+}
