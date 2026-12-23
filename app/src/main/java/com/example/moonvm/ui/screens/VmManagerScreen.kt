@@ -552,7 +552,12 @@ private fun VmEditorDialog(
                         FilterChip(selected = firmware == fw, onClick = { firmware = fw }, label = { Text(fw.name) })
                     }
                 }
-                OutlinedTextField(value = isoPath, onValueChange = { isoPath = it }, label = { Text("ISO Image Path (optional)") }, singleLine = true)
+                OutlinedTextField(
+                    value = isoPath,
+                    onValueChange = { isoPath = it },
+                    label = { Text("ISO File Path (optional, e.g. ~/MoonVM/ISOs/debian.iso)") },
+                    singleLine = true
+                )
                 Text("Networking", style = MaterialTheme.typography.labelMedium, color = TextSecondary)
                 Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     NetworkMode.entries.forEach { nm ->

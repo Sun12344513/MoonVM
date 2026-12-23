@@ -277,13 +277,13 @@ class SshManager(private val knownHostsPath: String? = null) {
                 while (!channel.isClosed) {
                     Thread.sleep(40)
                 }
-                val stdoutStr = out.toString(StandardCharsets.UTF_8.name())
-                val stderrStr = err.toString(StandardCharsets.UTF_8.name())
-                val combined = if (stderrStr.isNotBlank() && stdoutStr.isBlank()) stderrStr else stdoutStr
-                if (channel.exitStatus != 0 && stdoutStr.isBlank()) {
-                    Result.failure(IllegalStateException(stderrStr.ifBlank { "Exit code ${channel.exitStatus}" }))
+                val stdoutStr = out.toString(StandardCharsets.UTF_8.name()).trim()
+                val stderrStr = err.toString(StandardCharsets.UTF_8.name()).trim()
+                val combined = listOf(stdoutStr, stderrStr).filter { it.isNotBlank() }.joinToString("\n")
+                if (channel.exitStatus != 0) {
+                    Result.failure(IllegalStateException(combined.ifBlank { "Exit code ${channel.exitStatus}" }))
                 } else {
-                    Result.success(combined)
+                    Result.success(stdoutStr.ifBlank { stderrStr })
                 }
             } catch (e: CancellationException) {
                 throw e

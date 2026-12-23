@@ -511,6 +511,22 @@ class MoonVmViewModel(
         }
         if (vm.diskPath.isBlank()) {
             warnings += "Virtual disk path is required."
+        } else {
+            val lowerDisk = vm.diskPath.trim().lowercase()
+            if (lowerDisk.endsWith(".qcow2") && vm.diskFormatEnum() != DiskFormat.QCOW2) {
+                warnings += "Disk path ends with .qcow2, but format is set to ${vm.diskFormat}. Change format to QCOW2."
+            } else if ((lowerDisk.endsWith(".raw") || lowerDisk.endsWith(".img")) && vm.diskFormatEnum() == DiskFormat.QCOW2) {
+                warnings += "Disk path ends with .raw/.img, but format is set to QCOW2. Verify actual format with qemu-img info."
+            }
+        }
+        val iso = vm.isoPath?.trim().orEmpty()
+        if (iso.isNotEmpty() && (iso.endsWith("/") || !iso.contains("."))) {
+            warnings += "ISO path '$iso' looks like a directory. Specify a full .iso file path (or leave blank)."
+        }
+        if (vm.architecture.lowercase().let { it.contains("aarch64") || it.contains("arm64") } &&
+            vm.firmwareEnum() == com.example.moonvm.model.FirmwareType.BIOS
+        ) {
+            warnings += "ARM64 (-machine virt) does not support x86 BIOS. Use UEFI firmware (edk2-aarch64-code.fd) to boot ISOs."
         }
         return warnings
     }
@@ -586,7 +602,7 @@ class MoonVmViewModel(
                     repository.updateVmStatus(vm.id, VmStatus.ERROR)
                 }
                 addLog(LogCategory.VM_BOOT, LogLevel.ERROR, "${vm.name} $action failed: $msg")
-                notify("Action failed: ${msg.take(100)}")
+                notify("Action failed: ${msg.take(220)}")
                 throw IllegalStateException(msg)
             }
 

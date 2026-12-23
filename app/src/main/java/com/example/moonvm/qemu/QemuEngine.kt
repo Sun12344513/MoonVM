@@ -60,10 +60,19 @@ object QemuSanitizer {
 
     /**
      * Quotes an argument for POSIX sh while preserving a leading `$PREFIX/` or `~/`
-     * so Termux UEFI firmware paths and home-relative storage roots expand properly.
+     * (including after `file=`) so Termux UEFI firmware paths and home-relative
+     * disk/ISO paths expand properly even inside `-drive file=~/...,format=...`.
      */
     fun shellQuoteAllowPrefix(arg: String): String {
         return when {
+            arg.startsWith("file=\$PREFIX/") -> {
+                val rest = arg.removePrefix("file=\$PREFIX/").replace("'", "'\"'\"'")
+                "file=\"\$PREFIX\"/'$rest'"
+            }
+            arg.startsWith("file=~/") -> {
+                val rest = arg.removePrefix("file=~/").replace("'", "'\"'\"'")
+                "file=\"\$HOME\"/'$rest'"
+            }
             arg.startsWith("\$PREFIX/") -> {
                 val rest = arg.removePrefix("\$PREFIX/").replace("'", "'\"'\"'")
                 "\"\$PREFIX\"/'$rest'"
@@ -166,7 +175,11 @@ abstract class BaseQemuAdapter : EnvironmentAdapter {
             args += listOf("-vnc", "127.0.0.1:$vncDisplay")
             args += listOf("-device", vm.displayAdapter.ifBlank { recommendedDisplayAdapter(arch) })
             if (vm.usbTablet) {
-                args += listOf("-usb", "-device", "usb-tablet")
+                if (isArm) {
+                    args += listOf("-device", "qemu-xhci", "-device", "usb-tablet")
+                } else {
+                    args += listOf("-usb", "-device", "usb-tablet")
+                }
             }
         }
 
@@ -190,22 +203,55 @@ abstract class BaseQemuAdapter : EnvironmentAdapter {
         val logsDir = "$root/logs"
         val pidFile = "$logsDir/$safeName.pid"
         val logFile = "$logsDir/$safeName.log"
+        val qemuBin = qemuBinaryFor(vm, host)
+        val diskPath = QemuSanitizer.safePath(vm.diskPath)
+        val isoPath = vm.isoPath?.trim()?.takeIf { it.isNotEmpty() }?.let { QemuSanitizer.safePath(it) }
+        val arch = vm.architecture.lowercase()
+        val isArm = arch.contains("aarch64") || arch.contains("arm64")
+        val uefiHint = if (vm.firmwareEnum() == FirmwareType.UEFI) {
+            if (type == AdapterType.TERMUX) "\$PREFIX/share/qemu/edk2-aarch64-code.fd"
+            else if (isArm) "/usr/share/AAVMF/AAVMF_CODE.fd"
+            else "/usr/share/OVMF/OVMF_CODE.fd"
+        } else null
+
         val argsQuoted = buildSafeLaunchArgs(vm, host).joinToString(" ") { QemuSanitizer.shellQuoteAllowPrefix(it) }
         val qLogs = QemuSanitizer.shellQuoteAllowPrefix(logsDir)
         val qPid = QemuSanitizer.shellQuoteAllowPrefix(pidFile)
         val qLog = QemuSanitizer.shellQuoteAllowPrefix(logFile)
+        val qDisk = QemuSanitizer.shellQuoteAllowPrefix(diskPath)
+        val qIso = isoPath?.let { QemuSanitizer.shellQuoteAllowPrefix(it) }
+        val qBios = uefiHint?.let { QemuSanitizer.shellQuoteAllowPrefix(it) }
+
         return buildString {
             append("mkdir -p ").append(qLogs).append(" && ")
+            append("if ! command -v ").append(QemuSanitizer.shellQuote(qemuBin)).append(" >/dev/null 2>&1; then ")
+            append("echo \"ERROR: QEMU binary '$qemuBin' not found. Install it first (Termux: pkg install qemu-system-aarch64-headless qemu-utils).\"; exit 10; fi && ")
+            append("if [ ! -f ").append(qDisk).append(" ]; then ")
+            append("echo \"ERROR: Virtual disk not found: $diskPath. Create a QCOW2 disk in Storage tab first.\"; exit 13; fi && ")
+            if (qIso != null) {
+                append("if [ -d ").append(qIso).append(" ]; then ")
+                append("echo \"ERROR: ISO path is a directory ($isoPath). Specify a .iso file path or clear the ISO field.\"; exit 14; fi && ")
+                append("if [ ! -f ").append(qIso).append(" ]; then ")
+                append("echo \"ERROR: ISO file not found: $isoPath. Clear ISO path or verify the file exists.\"; exit 15; fi && ")
+            }
+            if (qBios != null) {
+                append("if [ ! -f ").append(qBios).append(" ]; then ")
+                append("echo \"ERROR: UEFI firmware missing ($uefiHint). Install edk2/ovmf firmware or switch VM firmware to BIOS.\"; exit 16; fi && ")
+            }
             append("if [ -f ").append(qPid).append(" ]; then ")
             append("OLD_PID=\$(cat ").append(qPid).append(" 2>/dev/null); ")
             append("if [ -n \"\$OLD_PID\" ] && kill -0 \"\$OLD_PID\" 2>/dev/null; then ")
             append("echo \"ERROR: VM '$safeName' is already running with PID \$OLD_PID\"; exit 11; ")
-            append("else rm -f ").append(qPid).append("; fi; fi && ")
-            append(argsQuoted).append(" >> ").append(qLog).append(" 2>&1 && ")
-            append("sleep 1 && ")
-            append("if [ -f ").append(qPid).append(" ] && kill -0 \$(cat ").append(qPid).append(") 2>/dev/null; then ")
+            append("else rm -f ").append(qPid).append("; fi; fi; ")
+            append(": > ").append(qLog).append("; ")
+            append(argsQuoted).append(" >> ").append(qLog).append(" 2>&1; ")
+            append("RC=\$?; ")
+            append("if [ \$RC -ne 0 ]; then ")
+            append("echo \"ERROR: QEMU exited with code \$RC\"; tail -n 25 ").append(qLog).append(" 2>/dev/null; exit \$RC; fi; ")
+            append("sleep 1; ")
+            append("if [ -f ").append(qPid).append(" ] && kill -0 \$(cat ").append(qPid).append(" 2>/dev/null) 2>/dev/null; then ")
             append("echo \"OK:PID=\$(cat ").append(qPid).append(")\"; ")
-            append("else echo \"ERROR: QEMU exited early. Check log: $logFile\"; tail -n 15 ").append(qLog).append(" 2>/dev/null; exit 12; fi")
+            append("else echo \"ERROR: QEMU exited early. Check log: $logFile\"; tail -n 25 ").append(qLog).append(" 2>/dev/null; exit 12; fi")
         }
     }
 }
@@ -261,43 +307,43 @@ object QemuCommands {
     }
 
     fun buildCreateDisk(path: String, format: DiskFormat, capacityGb: Int): String {
-        val safeP = QemuSanitizer.safePath(path)
+        val safeP = QemuSanitizer.shellQuoteAllowPrefix(QemuSanitizer.safePath(path))
         val cap = capacityGb.coerceIn(1, 4096)
-        return "mkdir -p \$(dirname ${QemuSanitizer.shellQuote(safeP)}) && qemu-img create -f ${format.qemuFormat} ${QemuSanitizer.shellQuote(safeP)} ${cap}G"
+        return "mkdir -p \$(dirname $safeP) && qemu-img create -f ${format.qemuFormat} $safeP ${cap}G"
     }
 
     fun buildInspectDisk(path: String): String =
-        "qemu-img info --output=human ${QemuSanitizer.shellQuote(QemuSanitizer.safePath(path))}"
+        "qemu-img info --output=human ${QemuSanitizer.shellQuoteAllowPrefix(QemuSanitizer.safePath(path))}"
 
     fun buildResizeDisk(path: String, deltaOrTargetGb: Int): String {
-        val safeP = QemuSanitizer.safePath(path)
+        val safeP = QemuSanitizer.shellQuoteAllowPrefix(QemuSanitizer.safePath(path))
         val target = deltaOrTargetGb.coerceIn(1, 4096)
-        return "qemu-img resize ${QemuSanitizer.shellQuote(safeP)} ${target}G"
+        return "qemu-img resize $safeP ${target}G"
     }
 
     fun buildCloneDisk(srcPath: String, destPath: String, format: DiskFormat): String =
-        "qemu-img convert -O ${format.qemuFormat} ${QemuSanitizer.shellQuote(QemuSanitizer.safePath(srcPath))} ${QemuSanitizer.shellQuote(QemuSanitizer.safePath(destPath))}"
+        "qemu-img convert -O ${format.qemuFormat} ${QemuSanitizer.shellQuoteAllowPrefix(QemuSanitizer.safePath(srcPath))} ${QemuSanitizer.shellQuoteAllowPrefix(QemuSanitizer.safePath(destPath))}"
 
     fun buildCreateSnapshot(diskPath: String, snapName: String): String =
-        "qemu-img snapshot -c ${QemuSanitizer.shellQuote(QemuSanitizer.safeIdentifier(snapName))} ${QemuSanitizer.shellQuote(QemuSanitizer.safePath(diskPath))}"
+        "qemu-img snapshot -c ${QemuSanitizer.shellQuote(QemuSanitizer.safeIdentifier(snapName))} ${QemuSanitizer.shellQuoteAllowPrefix(QemuSanitizer.safePath(diskPath))}"
 
     fun buildApplySnapshot(diskPath: String, snapName: String): String =
-        "qemu-img snapshot -a ${QemuSanitizer.shellQuote(QemuSanitizer.safeIdentifier(snapName))} ${QemuSanitizer.shellQuote(QemuSanitizer.safePath(diskPath))}"
+        "qemu-img snapshot -a ${QemuSanitizer.shellQuote(QemuSanitizer.safeIdentifier(snapName))} ${QemuSanitizer.shellQuoteAllowPrefix(QemuSanitizer.safePath(diskPath))}"
 
     fun buildDeleteSnapshot(diskPath: String, snapName: String): String =
-        "qemu-img snapshot -d ${QemuSanitizer.shellQuote(QemuSanitizer.safeIdentifier(snapName))} ${QemuSanitizer.shellQuote(QemuSanitizer.safePath(diskPath))}"
+        "qemu-img snapshot -d ${QemuSanitizer.shellQuote(QemuSanitizer.safeIdentifier(snapName))} ${QemuSanitizer.shellQuoteAllowPrefix(QemuSanitizer.safePath(diskPath))}"
 
     fun buildListSnapshots(diskPath: String): String =
-        "qemu-img snapshot -l ${QemuSanitizer.shellQuote(QemuSanitizer.safePath(diskPath))}"
+        "qemu-img snapshot -l ${QemuSanitizer.shellQuoteAllowPrefix(QemuSanitizer.safePath(diskPath))}"
 
     fun buildGracefulStop(vmName: String, storageRoot: String): String {
-        val pidFile = "${storageRoot.trimEnd('/')}/logs/${QemuSanitizer.safeIdentifier(vmName)}.pid"
-        return "if [ -f ${QemuSanitizer.shellQuote(pidFile)} ]; then PID=\$(cat ${QemuSanitizer.shellQuote(pidFile)}); kill -TERM \"\$PID\" 2>/dev/null || true; fi"
+        val pidFile = QemuSanitizer.shellQuoteAllowPrefix("${storageRoot.trimEnd('/')}/logs/${QemuSanitizer.safeIdentifier(vmName)}.pid")
+        return "if [ -f $pidFile ]; then PID=\$(cat $pidFile); kill -TERM \"\$PID\" 2>/dev/null || true; fi"
     }
 
     fun buildForceStop(vmName: String, storageRoot: String): String {
-        val pidFile = "${storageRoot.trimEnd('/')}/logs/${QemuSanitizer.safeIdentifier(vmName)}.pid"
-        return "if [ -f ${QemuSanitizer.shellQuote(pidFile)} ]; then PID=\$(cat ${QemuSanitizer.shellQuote(pidFile)}); kill -KILL \"\$PID\" 2>/dev/null || true; rm -f ${QemuSanitizer.shellQuote(pidFile)}; fi"
+        val pidFile = QemuSanitizer.shellQuoteAllowPrefix("${storageRoot.trimEnd('/')}/logs/${QemuSanitizer.safeIdentifier(vmName)}.pid")
+        return "if [ -f $pidFile ]; then PID=\$(cat $pidFile); kill -KILL \"\$PID\" 2>/dev/null || true; rm -f $pidFile; fi"
     }
 
     fun buildPauseOrResume(qmpPort: Int, pause: Boolean): String {

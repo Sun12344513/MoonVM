@@ -84,6 +84,7 @@ import com.example.ui.theme.StatusRunning
 import com.example.ui.theme.StatusRunningContainer
 import com.example.ui.theme.StatusWarning
 import com.example.ui.theme.StatusWarningContainer
+import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextSecondary
 
 @Composable
@@ -180,10 +181,17 @@ fun RemoteDesktopScreen(
                         }
                     }
                     is VncConnectionState.Error -> {
-                        Row(modifier = Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-                            StatusPill("ERROR", StatusError, StatusErrorContainer)
-                            Spacer(Modifier.width(8.dp))
-                            Text(s.message, style = MaterialTheme.typography.bodySmall, color = StatusError, maxLines = 1)
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                StatusPill("ERROR", StatusError, StatusErrorContainer)
+                                Spacer(Modifier.width(8.dp))
+                                Text(s.message, style = MaterialTheme.typography.bodySmall, color = StatusError, maxLines = 2)
+                            }
+                            Text(
+                                "Make sure the VM status is RUNNING in the VMs tab before connecting to VNC.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextMuted
+                            )
                         }
                     }
                     VncConnectionState.Disconnected -> {
