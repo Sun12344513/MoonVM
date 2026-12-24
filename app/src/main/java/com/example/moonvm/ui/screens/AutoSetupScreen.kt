@@ -132,7 +132,7 @@ fun AutoSetupScreen(
     ) {
         SectionHeader(
             title = "Auto Setup & Commands",
-            subtitle = "Automatically install Termux packages, create scripts, start Local API, download OS & build VM"
+            subtitle = "No Root • No ADB • User-space Termux automation (packages, scripts, Local API, OS ISO & QCOW2)"
         )
 
         // Target Status Card
@@ -152,9 +152,9 @@ fun AutoSetupScreen(
                         style = MaterialTheme.typography.titleSmall
                     )
                     Text(
-                        if (hasSshCreds) "In-app SSH + SFTP automation ready (live output)"
-                        else if (termuxEnv.runCommandPermissionGranted) "RUN_COMMAND intent available as fallback"
-                        else "Add Termux SSH host credentials or grant RUN_COMMAND",
+                        if (hasSshCreds) "In-app SSH + SFTP automation ready • No Root • No ADB"
+                        else if (termuxEnv.runCommandPermissionGranted) "RUN_COMMAND intent ready • No Root • No ADB"
+                        else "Add Termux SSH credentials or grant RUN_COMMAND (No Root / No ADB)",
                         style = MaterialTheme.typography.bodySmall,
                         color = if (hasSshCreds) LuminousCyan else StatusWarning
                     )
@@ -432,7 +432,7 @@ fun AutoSetupScreen(
                             .onFailure { viewModel.notify(it.message ?: "Blocked by Termux permissions") }
                     },
                     modifier = Modifier.height(48.dp)
-                ) { Text("Run in Termux App") }
+                ) { Text("Termux App", maxLines = 1) }
             }
         }
 

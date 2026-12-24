@@ -228,14 +228,14 @@ class TermuxAutoSetupRunner(
         return res.map { }
     }
 
-    /** Step 4: Download official OS ISO (resumable .part) and create a real QCOW2 virtual disk. */
+    /** Step 4: Download official OS ISO (live mirror resolution + resumable .part) and create a real QCOW2 virtual disk. */
     suspend fun downloadOsAndCreateDisk(
         cfg: SshConnectionConfig,
         entry: OsCatalogEntry,
         diskGb: Int,
         vmName: String
     ): Result<Pair<String, String>> {
-        val url = entry.officialIsoUrl
+        val primaryUrl = entry.officialIsoUrl
             ?: return Result.failure(IllegalStateException("${entry.name} requires a user-supplied ISO file."))
         val safeIso = QemuSanitizer.safeIdentifier(entry.isoFilename, "os.iso")
         val safeDisk = QemuSanitizer.safeIdentifier(vmName.lowercase().replace(" ", "_"), "vm") + ".qcow2"
@@ -243,11 +243,13 @@ class TermuxAutoSetupRunner(
         val isoPath = "~/MoonVM/ISOs/$safeIso"
         val clampedGb = diskGb.coerceIn(2, 256)
 
-        setRunning(true, "Downloading ${entry.name} & creating QCOW2...")
-        setStep("os", AutoStepStatus.RUNNING, "Downloading $safeIso...")
-        log("$ Provisioning ${entry.name}: ISO=$isoPath | Disk=$diskPath (${clampedGb}G)")
+        val candidates = (listOf(primaryUrl) + entry.fallbackIsoUrls).distinct()
+        val quotedCandidates = candidates.joinToString(" ") { QemuSanitizer.shellQuote(it) }
 
-        val qUrl = QemuSanitizer.shellQuote(url)
+        setRunning(true, "Downloading ${entry.name} & creating QCOW2...")
+        setStep("os", AutoStepStatus.RUNNING, "Resolving official mirror for $safeIso...")
+        log("$ Provisioning ${entry.name} (No Root / No ADB): ISO=$isoPath | Disk=$diskPath (${clampedGb}G)")
+
         val cmd = buildString {
             append("set -e; ")
             append("mkdir -p \"\$HOME/MoonVM/ISOs\" \"\$HOME/MoonVM/VirtualDisks\"; ")
@@ -256,8 +258,38 @@ class TermuxAutoSetupRunner(
             append("if [ -s \"\$ISO\" ]; then ")
             append("echo \"[OK] ISO already downloaded: \$ISO (\$(du -h \"\$ISO\" | awk '{print \$1}'))\"; ")
             append("else ")
-            append("echo \"[DOWNLOAD] Fetching official ISO...\"; ")
-            append("curl -fL --retry 3 --connect-timeout 20 -C - --progress-bar -o \"\${ISO}.part\" $qUrl; ")
+            append("RESOLVED_URL=\"\"; ")
+            append("for u in $quotedCandidates; do ")
+            append("if curl -fsLI --max-time 12 \"\$u\" >/dev/null 2>&1; then RESOLVED_URL=\"\$u\"; break; fi; ")
+            append("echo \"[MISS] \$u (skipping)\"; ")
+            append("done; ")
+            if (!entry.isoIndexUrl.isNullOrBlank() && !entry.isoFilenameRegex.isNullOrBlank()) {
+                val qIndex = QemuSanitizer.shellQuote(entry.isoIndexUrl)
+                val qRegex = QemuSanitizer.shellQuote(entry.isoFilenameRegex)
+                append("if [ -z \"\$RESOLVED_URL\" ]; then ")
+                append("echo \"[RESOLVE] Checking live mirror index: $qIndex\"; ")
+                if (entry.id == "debian-12-arm64") {
+                    // Find newest archived 12.x.0 release folder on cdimage.debian.org/cdimage/archive/
+                    append("LATEST_VER=\$(curl -fsL --max-time 15 $qIndex | grep -oE '12\\.[0-9]+\\.0/' | tr -d '/' | sort -Vu | tail -n 1 || true); ")
+                    append("if [ -n \"\$LATEST_VER\" ]; then ")
+                    append("DIR_URL=\"https://cdimage.debian.org/cdimage/archive/\${LATEST_VER}/arm64/iso-cd/\"; ")
+                    append("FILE=\$(curl -fsL --max-time 15 \"\$DIR_URL\" | grep -oE $qRegex | sort -Vu | tail -n 1 || true); ")
+                    append("if [ -n \"\$FILE\" ]; then RESOLVED_URL=\"\${DIR_URL}\${FILE}\"; fi; ")
+                    append("fi; ")
+                } else {
+                    append("FILE=\$(curl -fsL --max-time 15 $qIndex | grep -oE $qRegex | sort -Vu | tail -n 1 || true); ")
+                    append("if [ -n \"\$FILE\" ]; then ")
+                    append("BASE=$qIndex; ")
+                    append("RESOLVED_URL=\"\${BASE%/}/\${FILE}\"; ")
+                    append("fi; ")
+                }
+                append("fi; ")
+            }
+            append("if [ -z \"\$RESOLVED_URL\" ]; then ")
+            append("echo \"[ERROR] No reachable official ISO mirror found for ${entry.name}. Try Debian 13 or Alpine 3.21, or check internet.\"; exit 22; fi; ")
+            append("echo \"[RESOLVED] \$RESOLVED_URL\"; ")
+            append("echo \"[DOWNLOAD] Fetching official ISO (resumable)...\"; ")
+            append("curl -fL --retry 3 --connect-timeout 20 -C - --progress-bar -o \"\${ISO}.part\" \"\$RESOLVED_URL\"; ")
             append("mv \"\${ISO}.part\" \"\$ISO\"; ")
             append("echo \"[OK] Saved ISO: \$ISO (\$(du -h \"\$ISO\" | awk '{print \$1}'))\"; ")
             append("fi; ")
