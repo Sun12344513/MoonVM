@@ -118,7 +118,7 @@ fun CreateAccountDialog(
                     contentDescription = null,
                     tint = LuminousCyan
                 )
-                Text(if (step == 0) "Create Account" else "Verify Anti-Bot Code")
+                Text(if (step == 0) "Create VM Account" else "Verify VM Account Code")
             }
         },
         text = {
@@ -128,7 +128,12 @@ fun CreateAccountDialog(
             ) {
                 if (step == 0) {
                     Text(
-                        "Account Role",
+                        "Creates a guest OS account inside your Virtual Machine (NOT an app login account).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                    Text(
+                        "VM Account Role",
                         style = MaterialTheme.typography.labelMedium,
                         color = LuminousCyan
                     )
@@ -225,7 +230,7 @@ fun CreateAccountDialog(
                     )
                 } else {
                     Text(
-                        "Enter the 6-digit anti-bot verification code for $email (username: $username, role: ${role.label}).",
+                        "Enter the 6-digit verification code to create VM account '$username' ($email, role: ${role.label}).",
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary
                     )

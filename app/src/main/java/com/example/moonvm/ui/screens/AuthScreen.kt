@@ -21,20 +21,27 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Login
 import androidx.compose.material.icons.outlined.CloudSync
 import androidx.compose.material.icons.outlined.DesktopWindows
 import androidx.compose.material.icons.outlined.FolderShared
 import androidx.compose.material.icons.outlined.Lock
-import androidx.compose.material.icons.outlined.PersonAdd
 import androidx.compose.material.icons.outlined.Terminal
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -56,9 +63,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
 import com.example.R
-import com.example.moonvm.auth.LocalAccountManager
 import com.example.moonvm.auth.attemptAutoSignIn
 import com.example.moonvm.auth.onGoogleSignInClicked
+import com.google.firebase.Firebase
+import com.google.firebase.auth.auth
 import com.example.ui.theme.CyanContainer
 import com.example.ui.theme.ElectricBlue
 import com.example.ui.theme.GlassBorder
@@ -81,9 +89,7 @@ fun AuthScreen(
 
     var isLoading by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
-    var showCreateAccount by remember { mutableStateOf(false) }
-    var accountNotice by remember { mutableStateOf<String?>(null) }
-    val localAccountManager = remember { LocalAccountManager(context.applicationContext) }
+    var showEmailAuthDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         attemptAutoSignIn(
@@ -273,27 +279,17 @@ fun AuthScreen(
             Spacer(Modifier.height(10.dp))
 
             OutlinedButton(
-                onClick = { showCreateAccount = true },
+                onClick = { showEmailAuthDialog = true },
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier
                     .widthIn(max = 480.dp)
                     .fillMaxWidth()
                     .height(50.dp)
-                    .testTag("auth_create_account_button")
+                    .testTag("auth_email_sign_in_button")
             ) {
-                Icon(Icons.Outlined.PersonAdd, contentDescription = null, tint = LuminousCyan, modifier = Modifier.size(18.dp))
+                Icon(Icons.AutoMirrored.Outlined.Login, contentDescription = null, tint = LuminousCyan, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.size(8.dp))
-                Text("Create Account (root / admin / user)", color = LuminousCyan)
-            }
-
-            if (accountNotice != null) {
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    text = accountNotice.orEmpty(),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = LuminousCyan,
-                    modifier = Modifier.widthIn(max = 480.dp)
-                )
+                Text("Sign In / Register App Account", color = LuminousCyan)
             }
 
             Spacer(Modifier.height(12.dp))
@@ -304,7 +300,7 @@ fun AuthScreen(
             ) {
                 Icon(Icons.Outlined.Lock, contentDescription = null, tint = TextMuted, modifier = Modifier.size(14.dp))
                 Text(
-                    text = "SSH keys & passwords are encrypted strictly on this device.",
+                    text = "VM accounts (root / admin / user) are managed inside VMs after sign-in.",
                     style = MaterialTheme.typography.bodySmall,
                     color = TextMuted
                 )
@@ -313,17 +309,132 @@ fun AuthScreen(
         }
     }
 
-    if (showCreateAccount) {
-        CreateAccountDialog(
-            onDismiss = { showCreateAccount = false },
-            onCreate = { username, email, password, role ->
-                localAccountManager.createAccount(username, email, password, role)
-            },
-            onSuccess = { acc ->
-                accountNotice = "Created ${acc.role.label} account '${acc.username}'. Sign in with Google to enter your workstation."
+    if (showEmailAuthDialog) {
+        AppEmailAuthDialog(
+            onDismiss = { showEmailAuthDialog = false },
+            onAuthenticated = {
+                showEmailAuthDialog = false
+                onAuthSuccess()
             }
         )
     }
+}
+
+@Composable
+fun AppEmailAuthDialog(
+    onDismiss: () -> Unit,
+    onAuthenticated: () -> Unit
+) {
+    var isRegisterMode by remember { mutableStateOf(false) }
+    var email by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+    var confirmPassword by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var errMsg by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (isRegisterMode) "Register App Account" else "App Sign In") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = !isRegisterMode,
+                        onClick = { isRegisterMode = false; errMsg = null },
+                        label = { Text("Sign In") }
+                    )
+                    FilterChip(
+                        selected = isRegisterMode,
+                        onClick = { isRegisterMode = true; errMsg = null },
+                        label = { Text("Create App Account") }
+                    )
+                }
+                Text(
+                    "Sign in to the MoonVM app with email & password. (Guest VM accounts like root / administrator / user are created inside the VMs tab.)",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextSecondary
+                )
+                OutlinedTextField(
+                    value = email,
+                    onValueChange = { email = it.trim(); errMsg = null },
+                    label = { Text("Email") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("app_auth_email")
+                )
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it; errMsg = null },
+                    label = { Text("Password (min 6 chars)") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("app_auth_password")
+                )
+                if (isRegisterMode) {
+                    OutlinedTextField(
+                        value = confirmPassword,
+                        onValueChange = { confirmPassword = it; errMsg = null },
+                        label = { Text("Confirm Password") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                if (errMsg != null) {
+                    Text(errMsg.orEmpty(), style = MaterialTheme.typography.bodySmall, color = StatusError)
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = !busy,
+                colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue),
+                modifier = Modifier.height(48.dp).testTag("app_auth_submit"),
+                onClick = {
+                    val cleanEmail = email.trim()
+                    if (!cleanEmail.contains("@") || cleanEmail.length < 5) {
+                        errMsg = "Please enter a valid email address."
+                        return@Button
+                    }
+                    if (password.length < 6) {
+                        errMsg = "Password must be at least 6 characters."
+                        return@Button
+                    }
+                    if (isRegisterMode && password != confirmPassword) {
+                        errMsg = "Passwords do not match."
+                        return@Button
+                    }
+                    busy = true
+                    errMsg = null
+                    val task = if (isRegisterMode) {
+                        Firebase.auth.createUserWithEmailAndPassword(cleanEmail, password)
+                    } else {
+                        Firebase.auth.signInWithEmailAndPassword(cleanEmail, password)
+                    }
+                    task.addOnCompleteListener { res ->
+                        busy = false
+                        if (res.isSuccessful) {
+                            onAuthenticated()
+                        } else {
+                            val raw = res.exception?.localizedMessage ?: "Authentication failed"
+                            errMsg = if (raw.contains("CONFIGURATION_NOT_FOUND", true) || raw.contains("operation-not-allowed", true)) {
+                                "Email/Password sign-in is disabled on the backend. Please use 'Sign in with Google' or enable Email/Password in Firebase Auth."
+                            } else raw
+                        }
+                    }
+                }
+            ) {
+                if (busy) {
+                    CircularProgressIndicator(Modifier.size(18.dp), color = Color.White, strokeWidth = 2.dp)
+                } else {
+                    Text(if (isRegisterMode) "Register" else "Sign In")
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, modifier = Modifier.height(48.dp)) { Text("Cancel") }
+        }
+    )
 }
 
 @Composable

@@ -1,6 +1,7 @@
 package com.example.moonvm.localvm
 
 import android.content.Context
+import com.example.moonvm.auth.MoonVmAccountRole
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -123,6 +124,41 @@ class InAppVmStore(context: Context) {
         val next = _vms.value.filterNot { it.id == vmId }
         saveVms(next)
         _vms.value = next
+    }
+
+    /** Seeds a real guest OS account directory & passwd/group entry inside this In-App VM's rootfs. */
+    fun provisionUser(vmId: String, username: String, role: MoonVmAccountRole) {
+        val rootfs = rootfsDir(vmId)
+        val homeDir = if (role == MoonVmAccountRole.ROOT) {
+            File(rootfs, "root")
+        } else {
+            File(rootfs, "home/$username")
+        }
+        File(homeDir, "Desktop").mkdirs()
+        File(homeDir, "Downloads").mkdirs()
+
+        val etcDir = File(rootfs, "etc").apply { mkdirs() }
+        val passwdFile = File(etcDir, "passwd")
+        val existingPasswd = if (passwdFile.exists()) passwdFile.readText() else "root:x:0:0:root:/root:/bin/bash\n"
+        if (role != MoonVmAccountRole.ROOT && !existingPasswd.lines().any { it.startsWith("$username:") }) {
+            val uid = 1000 + existingPasswd.lines().count { it.isNotBlank() }
+            val comment = if (role == MoonVmAccountRole.ADMINISTRATOR) "VM Administrator" else "VM User"
+            passwdFile.writeText(existingPasswd.trimEnd() + "\n$username:x:$uid:$uid:$comment:/home/$username:/bin/bash\n")
+        }
+
+        if (role == MoonVmAccountRole.ADMINISTRATOR) {
+            val groupFile = File(etcDir, "group")
+            val existingGroup = if (groupFile.exists()) groupFile.readText() else "root:x:0:\nsudo:x:27:\n"
+            val updated = existingGroup.lines().map { line ->
+                if (line.startsWith("sudo:")) {
+                    val members = line.substringAfterLast(':')
+                        .split(',').map { it.trim() }.filter { it.isNotEmpty() }.toMutableSet()
+                    members.add(username)
+                    line.substringBeforeLast(':') + ":" + members.joinToString(",")
+                } else line
+            }.joinToString("\n")
+            groupFile.writeText(updated.trimEnd() + "\n")
+        }
     }
 
     fun createSnapshot(vmId: String, snapName: String): Result<InAppSnapshot> = runCatching {

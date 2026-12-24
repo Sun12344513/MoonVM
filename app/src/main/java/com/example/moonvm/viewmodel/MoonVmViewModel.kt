@@ -1689,29 +1689,44 @@ class MoonVmViewModel(
             .onFailure { notify("Snapshot failed: ${it.message}") }
     }
 
-    // --- Local Accounts (root / administrator / user) ---
+    // --- VM Guest Accounts (root / administrator / user inside Virtual Machines) ---
     fun createLocalAccount(
         username: String,
         email: String,
         password: String,
-        role: MoonVmAccountRole
+        role: MoonVmAccountRole,
+        targetInAppVmId: String? = null
     ): Result<LocalAccount> {
         val res = accountManager.createAccount(username, email, password, role)
-        res.onSuccess {
-            addLog(LogCategory.SYSTEM, LogLevel.INFO, "Created verified account '${it.username}' (role=${it.role.cliName})")
-            notify("Created ${it.role.label} account '${it.username}'")
+        res.onSuccess { acc ->
+            if (!targetInAppVmId.isNullOrBlank()) {
+                runCatching { inAppVmStore.provisionUser(targetInAppVmId, acc.username, acc.role) }
+            } else {
+                // Also seed into existing In-App VMs so users can immediately `su <username>` in console
+                inAppVmStore.vms.value.forEach { vm ->
+                    runCatching { inAppVmStore.provisionUser(vm.id, acc.username, acc.role) }
+                }
+            }
+            addLog(LogCategory.SYSTEM, LogLevel.INFO, "Created VM guest account '${acc.username}' (role=${acc.role.cliName})")
+            notify("Created VM ${acc.role.label} account '${acc.username}'")
         }
         return res
     }
 
+    fun provisionAccountToInAppVm(vmId: String, account: LocalAccount) {
+        runCatching { inAppVmStore.provisionUser(vmId, account.username, account.role) }
+            .onSuccess { notify("Added '${account.username}' (${account.role.cliName}) to In-App VM") }
+            .onFailure { notify("Failed to add VM user: ${it.message}") }
+    }
+
     fun selectLocalAccount(id: String) {
         accountManager.setActiveAccount(id)
-        notify("Switched active account")
+        notify("Active VM account switched")
     }
 
     fun deleteLocalAccount(id: String) {
         accountManager.deleteAccount(id)
-        notify("Deleted local account")
+        notify("Deleted VM guest account")
     }
 
     // --- Direct Mirror Browser & Arbitrary Path Upload/Download ---

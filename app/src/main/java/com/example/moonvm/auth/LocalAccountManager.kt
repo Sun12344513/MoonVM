@@ -11,9 +11,9 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 
 enum class MoonVmAccountRole(val cliName: String, val label: String, val description: String) {
-    USER("user", "User", "Standard workspace access inside MoonVM & In-App VMs"),
-    ADMINISTRATOR("administrator", "Administrator", "Full VM, storage, network & account management"),
-    ROOT("root", "Root", "Unrestricted superuser identity for system & VM shells")
+    USER("user", "User", "Standard guest OS account inside a Virtual Machine"),
+    ADMINISTRATOR("administrator", "Administrator", "Guest OS account with sudo / admin privileges inside a VM"),
+    ROOT("root", "Root", "Superuser (root) account identity inside a VM shell")
 }
 
 data class LocalAccount(
@@ -25,7 +25,16 @@ data class LocalAccount(
     val passwordSalt: String,
     val verified: Boolean = true,
     val createdAtMs: Long = System.currentTimeMillis()
-)
+) {
+    fun buildGuestProvisionCommand(passwordPlaceholder: String = "<YOUR_PASSWORD>"): String = when (role) {
+        MoonVmAccountRole.ROOT ->
+            "echo \"root:$passwordPlaceholder\" | sudo chpasswd && echo \"[OK] root password updated\""
+        MoonVmAccountRole.ADMINISTRATOR ->
+            "sudo useradd -m -s /bin/bash \"$username\" && echo \"$username:$passwordPlaceholder\" | sudo chpasswd && (sudo usermod -aG sudo \"$username\" 2>/dev/null || sudo usermod -aG wheel \"$username\" 2>/dev/null || true) && echo \"[OK] admin '$username' ready\""
+        MoonVmAccountRole.USER ->
+            "sudo useradd -m -s /bin/bash \"$username\" && echo \"$username:$passwordPlaceholder\" | sudo chpasswd && echo \"[OK] user '$username' ready\""
+    }
+}
 
 data class UsernameCheckResult(
     val valid: Boolean,

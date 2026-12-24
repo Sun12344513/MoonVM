@@ -22,6 +22,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Login
 import androidx.compose.material.icons.automirrored.outlined.Logout
 import androidx.compose.material.icons.outlined.BugReport
 import androidx.compose.material.icons.outlined.ContentCopy
@@ -221,6 +222,7 @@ fun SettingsScreen(
     var scriptIdx by remember { mutableIntStateOf(0) }
 
     var showCreateAccountDialog by remember { mutableStateOf(false) }
+    var showAppSignInDialog by remember { mutableStateOf(false) }
     var showDeleteAccountDialog by remember { mutableStateOf(false) }
     var pendingDeleteLocal by remember { mutableStateOf<LocalAccount?>(null) }
     var showKillAllDialog by remember { mutableStateOf(false) }
@@ -244,7 +246,7 @@ fun SettingsScreen(
         )
 
         GlassCard(modifier = Modifier.fillMaxWidth()) {
-            Text("Signed-in Account", style = MaterialTheme.typography.titleMedium)
+            Text("App Account (Sign In / Out)", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(4.dp))
             Text(userName.ifBlank { "MoonVM Operator" }, style = MaterialTheme.typography.bodyMedium)
             Text(userEmail, style = MaterialTheme.typography.labelSmall, color = LuminousCyan)
@@ -253,6 +255,15 @@ fun SettingsScreen(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                Button(
+                    onClick = { showAppSignInDialog = true },
+                    colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue),
+                    modifier = Modifier.height(48.dp).testTag("settings_sign_in_button")
+                ) {
+                    Icon(Icons.AutoMirrored.Outlined.Login, null, Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Sign In / Switch")
+                }
                 OutlinedButton(onClick = { viewModel.setShowWizard(true) }, modifier = Modifier.height(48.dp)) {
                     Icon(Icons.Outlined.RocketLaunch, null, Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
@@ -274,7 +285,7 @@ fun SettingsScreen(
             }
         }
 
-        // Local Accounts & Roles (root / administrator / user)
+        // VM Guest Accounts (root / administrator / user inside Virtual Machines — NOT app login)
         GlassCard(modifier = Modifier.fillMaxWidth()) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -282,9 +293,9 @@ fun SettingsScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("Accounts & Roles", style = MaterialTheme.typography.titleMedium)
+                    Text("VM Guest Accounts", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "Create verified root, administrator, or user accounts with anti-bot checks.",
+                        "Create guest OS accounts (root / administrator / user) for Virtual Machines — not app login.",
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary
                     )
@@ -296,7 +307,7 @@ fun SettingsScreen(
                 ) {
                     Icon(Icons.Outlined.PersonAdd, null, Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("Create")
+                    Text("Add VM User")
                 }
             }
             if (localAccounts.isNotEmpty()) {
@@ -510,6 +521,16 @@ fun SettingsScreen(
         CreateAccountDialog(
             onDismiss = { showCreateAccountDialog = false },
             onCreate = { u, e, p, r -> viewModel.createLocalAccount(u, e, p, r) }
+        )
+    }
+
+    if (showAppSignInDialog) {
+        AppEmailAuthDialog(
+            onDismiss = { showAppSignInDialog = false },
+            onAuthenticated = {
+                showAppSignInDialog = false
+                viewModel.notify("Signed in to MoonVM app")
+            }
         )
     }
 
