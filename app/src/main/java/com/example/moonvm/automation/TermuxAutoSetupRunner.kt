@@ -229,23 +229,91 @@ class TermuxAutoSetupRunner(
         return res.map { }
     }
 
-    /** Step 4: Download official OS ISO (live mirror resolution + resumable .part) and create a real QCOW2 virtual disk. */
+    /** Step 4: Download official Cloud .qcow2/.img (default) or .iso installer and prepare a bootable QCOW2 disk. */
     suspend fun downloadOsAndCreateDisk(
         cfg: SshConnectionConfig,
         entry: OsCatalogEntry,
         diskGb: Int,
         vmName: String
     ): Result<Pair<String, String>> {
+        val isDiskImage = entry.imageFormat.lowercase() != "iso"
         val primaryUrl = entry.officialIsoUrl
-            ?: return Result.failure(IllegalStateException("${entry.name} requires a user-supplied ISO file."))
+        if (primaryUrl == null && (entry.isoIndexUrl.isNullOrBlank() || entry.isoFilenameRegex.isNullOrBlank())) {
+            return Result.failure(IllegalStateException("${entry.name} requires a user-supplied official image."))
+        }
+        val clampedGb = diskGb.coerceIn(2, 256)
+        val candidates = listOfNotNull(primaryUrl) + entry.fallbackIsoUrls
+        val quotedCandidates = candidates.distinct().joinToString(" ") { QemuSanitizer.shellQuote(it) }
+
+        if (isDiskImage) {
+            val safeFile = QemuSanitizer.safeIdentifier(entry.isoFilename, "cloud.qcow2")
+            val diskPath = "~/MoonVM/VirtualDisks/$safeFile"
+            setRunning(true, "Downloading ${entry.name} (${entry.imageFormat.uppercase()})...")
+            setStep("os", AutoStepStatus.RUNNING, "Resolving official cloud mirror for $safeFile...")
+            log("$ Provisioning Cloud Image ${entry.name} (No Root / No ADB): Disk=$diskPath (resize ${clampedGb}G)")
+            entry.defaultLogin?.let { log("[LOGIN] Default login: $it") }
+
+            val cmd = buildString {
+                append("set -e; ")
+                append("mkdir -p \"\$HOME/MoonVM/VirtualDisks\"; ")
+                append("DISK=\"\$HOME/MoonVM/VirtualDisks/$safeFile\"; ")
+                append("if [ -s \"\$DISK\" ]; then ")
+                append("echo \"[OK] Cloud image already downloaded: \$DISK (\$(du -h \"\$DISK\" | awk '{print \$1}'))\"; ")
+                append("else ")
+                append("RESOLVED_URL=\"\"; ")
+                if (quotedCandidates.isNotBlank()) {
+                    append("for u in $quotedCandidates; do ")
+                    append("if curl -fsLI --max-time 12 \"\$u\" >/dev/null 2>&1; then RESOLVED_URL=\"\$u\"; break; fi; ")
+                    append("echo \"[MISS] \$u (skipping)\"; ")
+                    append("done; ")
+                }
+                if (!entry.isoIndexUrl.isNullOrBlank() && !entry.isoFilenameRegex.isNullOrBlank()) {
+                    val qIndex = QemuSanitizer.shellQuote(entry.isoIndexUrl)
+                    val qRegex = QemuSanitizer.shellQuote(entry.isoFilenameRegex)
+                    append("if [ -z \"\$RESOLVED_URL\" ]; then ")
+                    append("echo \"[RESOLVE] Checking live mirror index: $qIndex\"; ")
+                    append("FILE=\$(curl -fsL --max-time 15 $qIndex | grep -oE $qRegex | sort -Vu | tail -n 1 || true); ")
+                    append("if [ -n \"\$FILE\" ]; then BASE=$qIndex; RESOLVED_URL=\"\${BASE%/}/\${FILE}\"; fi; ")
+                    append("fi; ")
+                }
+                append("if [ -z \"\$RESOLVED_URL\" ]; then ")
+                append("echo \"[ERROR] No reachable official cloud mirror found for ${entry.name}. Check internet or try Debian 12 NoCloud.\"; exit 22; fi; ")
+                append("echo \"[RESOLVED] \$RESOLVED_URL\"; ")
+                append("echo \"[DOWNLOAD] Fetching verified cloud image (resumable)...\"; ")
+                append("curl -fL --retry 3 --connect-timeout 20 -C - --progress-bar -o \"\${DISK}.part\" \"\$RESOLVED_URL\"; ")
+                append("mv \"\${DISK}.part\" \"\$DISK\"; ")
+                append("echo \"[OK] Saved cloud image: \$DISK (\$(du -h \"\$DISK\" | awk '{print \$1}'))\"; ")
+                append("fi; ")
+                if (entry.imageFormat.lowercase() == "qcow2") {
+                    append("qemu-img resize \"\$DISK\" ${clampedGb}G >/dev/null 2>&1 || true; ")
+                }
+                append("qemu-img info --output=human \"\$DISK\" | head -n 6; ")
+                entry.defaultLogin?.let { login ->
+                    append("echo \"[LOGIN] ${login.replace("\"", "'")}\"; ")
+                }
+            }
+
+            val res = sshManager.execCommandStreaming(cfg, cmd) { log(it) }
+            return res.fold(
+                onSuccess = {
+                    setStep("os", AutoStepStatus.OK, "Ready: $safeFile")
+                    setRunning(false)
+                    Result.success(diskPath to "")
+                },
+                onFailure = { err ->
+                    val msg = err.message ?: "Cloud image download failed"
+                    log("[FAILED] $msg")
+                    setStep("os", AutoStepStatus.ERROR, msg.take(120))
+                    setRunning(false, error = msg)
+                    Result.failure(err)
+                }
+            )
+        }
+
         val safeIso = QemuSanitizer.safeIdentifier(entry.isoFilename, "os.iso")
         val safeDisk = QemuSanitizer.safeIdentifier(vmName.lowercase().replace(" ", "_"), "vm") + ".qcow2"
         val diskPath = "~/MoonVM/VirtualDisks/$safeDisk"
         val isoPath = "~/MoonVM/ISOs/$safeIso"
-        val clampedGb = diskGb.coerceIn(2, 256)
-
-        val candidates = (listOf(primaryUrl) + entry.fallbackIsoUrls).distinct()
-        val quotedCandidates = candidates.joinToString(" ") { QemuSanitizer.shellQuote(it) }
 
         setRunning(true, "Downloading ${entry.name} & creating QCOW2...")
         setStep("os", AutoStepStatus.RUNNING, "Resolving official mirror for $safeIso...")
@@ -260,17 +328,18 @@ class TermuxAutoSetupRunner(
             append("echo \"[OK] ISO already downloaded: \$ISO (\$(du -h \"\$ISO\" | awk '{print \$1}'))\"; ")
             append("else ")
             append("RESOLVED_URL=\"\"; ")
-            append("for u in $quotedCandidates; do ")
-            append("if curl -fsLI --max-time 12 \"\$u\" >/dev/null 2>&1; then RESOLVED_URL=\"\$u\"; break; fi; ")
-            append("echo \"[MISS] \$u (skipping)\"; ")
-            append("done; ")
+            if (quotedCandidates.isNotBlank()) {
+                append("for u in $quotedCandidates; do ")
+                append("if curl -fsLI --max-time 12 \"\$u\" >/dev/null 2>&1; then RESOLVED_URL=\"\$u\"; break; fi; ")
+                append("echo \"[MISS] \$u (skipping)\"; ")
+                append("done; ")
+            }
             if (!entry.isoIndexUrl.isNullOrBlank() && !entry.isoFilenameRegex.isNullOrBlank()) {
                 val qIndex = QemuSanitizer.shellQuote(entry.isoIndexUrl)
                 val qRegex = QemuSanitizer.shellQuote(entry.isoFilenameRegex)
                 append("if [ -z \"\$RESOLVED_URL\" ]; then ")
                 append("echo \"[RESOLVE] Checking live mirror index: $qIndex\"; ")
                 if (entry.id == "debian-12-arm64") {
-                    // Find newest archived 12.x.0 release folder on cdimage.debian.org/cdimage/archive/
                     append("LATEST_VER=\$(curl -fsL --max-time 15 $qIndex | grep -oE '12\\.[0-9]+\\.0/' | tr -d '/' | sort -Vu | tail -n 1 || true); ")
                     append("if [ -n \"\$LATEST_VER\" ]; then ")
                     append("DIR_URL=\"https://cdimage.debian.org/cdimage/archive/\${LATEST_VER}/arm64/iso-cd/\"; ")
@@ -287,7 +356,7 @@ class TermuxAutoSetupRunner(
                 append("fi; ")
             }
             append("if [ -z \"\$RESOLVED_URL\" ]; then ")
-            append("echo \"[ERROR] No reachable official ISO mirror found for ${entry.name}. Try Debian 13 or Alpine 3.21, or check internet.\"; exit 22; fi; ")
+            append("echo \"[ERROR] No reachable official ISO mirror found for ${entry.name}. Try Debian 12 NoCloud (.qcow2) instead.\"; exit 22; fi; ")
             append("echo \"[RESOLVED] \$RESOLVED_URL\"; ")
             append("echo \"[DOWNLOAD] Fetching official ISO (resumable)...\"; ")
             append("curl -fL --retry 3 --connect-timeout 20 -C - --progress-bar -o \"\${ISO}.part\" \"\$RESOLVED_URL\"; ")

@@ -99,16 +99,16 @@ fun AutoSetupScreen(
     val hasSshCreds = activeHost != null && viewModel.buildSshConfigForHost(activeHost) != null
 
     val linuxCatalog = remember {
-        OsCatalog.entries.filter { !it.requiresUserSuppliedIso && it.officialIsoUrl != null }
+        OsCatalog.entries.filter { !it.requiresUserSuppliedIso && (it.officialIsoUrl != null || it.isoIndexUrl != null) }
     }
     var selectedOs by remember {
-        mutableStateOf(linuxCatalog.firstOrNull { it.id == "debian-12-arm64" } ?: linuxCatalog.first())
+        mutableStateOf(OsCatalog.defaultCloudImage())
     }
-    var vmName by remember { mutableStateOf("Debian ARM64") }
+    var vmName by remember { mutableStateOf("Debian 12 Cloud") }
     var cpuCores by remember { mutableStateOf("2") }
     var ramMb by remember { mutableStateOf("1024") }
-    var diskGb by remember { mutableStateOf("12") }
-    var customCmd by remember { mutableStateOf("ls -la ~/MoonVM/ISOs ~/MoonVM/VirtualDisks ~/MoonVM/scripts") }
+    var diskGb by remember { mutableStateOf("10") }
+    var customCmd by remember { mutableStateOf("ls -la ~/MoonVM/VirtualDisks ~/MoonVM/ISOs ~/MoonVM/scripts") }
 
     val logScroll = rememberScrollState()
     LaunchedEffect(autoState.outputLines.size) {
@@ -251,10 +251,21 @@ fun AutoSetupScreen(
             }
             Spacer(Modifier.height(6.dp))
             Text(
-                "Saves ISO to ~/MoonVM/ISOs/${selectedOs.isoFilename} and creates QCOW2 disk in ~/MoonVM/VirtualDisks/.",
+                if (selectedOs.imageFormat.lowercase() != "iso")
+                    "Fast pre-built ${selectedOs.imageFormat.uppercase()} -> ~/MoonVM/VirtualDisks/${selectedOs.isoFilename} (no slow ISO install!)"
+                else
+                    "Saves ISO to ~/MoonVM/ISOs/${selectedOs.isoFilename} and creates QCOW2 disk in ~/MoonVM/VirtualDisks/.",
                 style = MaterialTheme.typography.labelSmall,
-                color = TextMuted
+                color = LuminousCyan
             )
+            selectedOs.defaultLogin?.let { login ->
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    "Verified: ${selectedOs.sourceLabel} • Login: $login",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextMuted
+                )
+            }
             Spacer(Modifier.height(12.dp))
             Button(
                 enabled = hasSshCreds && !autoState.running,
@@ -374,7 +385,7 @@ fun AutoSetupScreen(
                 ) {
                     Icon(Icons.Outlined.CloudDownload, null, Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("4. Get OS + Disk")
+                    Text(if (selectedOs.imageFormat.lowercase() != "iso") "4. Get Cloud IMG" else "4. Get OS + Disk")
                 }
                 OutlinedButton(
                     enabled = hasSshCreds && !autoState.running,

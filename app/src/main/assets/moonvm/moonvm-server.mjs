@@ -553,6 +553,45 @@ function downloadIsoStreaming(urlStr, filename, expectedSha256, allowAnyHttps = 
   return { taskId: task.id, filename: safeName, path: destPath };
 }
 
+function buildCloudInitSeedIso(vmId, vmName, username = 'moonvm', password = 'moonvm') {
+  const isoTool = whichBinary('xorriso') || whichBinary('genisoimage') || whichBinary('mkisofs');
+  if (!isoTool) return null;
+  const seedDir = path.join(DIRS.tmp, `seed_${safeId(vmId)}`);
+  fs.mkdirSync(seedDir, { recursive: true });
+  const metaData = `instance-id: ${safeId(vmId)}\nlocal-hostname: ${safeId(vmName, 'moonvm').replace(/_/g, '-')}\n`;
+  const userData = [
+    '#cloud-config',
+    'ssh_pwauth: true',
+    'disable_root: false',
+    `chpasswd:`,
+    `  expire: false`,
+    `  list: |`,
+    `    root:${password}`,
+    `    ${username}:${password}`,
+    `users:`,
+    `  - name: ${username}`,
+    `    sudo: ALL=(ALL) NOPASSWD:ALL`,
+    `    shell: /bin/bash`,
+    `    lock_passwd: false`,
+  ].join('\n') + '\n';
+  fs.writeFileSync(path.join(seedDir, 'meta-data'), metaData, 'utf8');
+  fs.writeFileSync(path.join(seedDir, 'user-data'), userData, 'utf8');
+  const outIso = path.join(DIRS.config, `cidata_${safeId(vmId)}.iso`);
+  try {
+    if (isoTool.endsWith('xorriso')) {
+      execFileSync(isoTool, ['-as', 'mkisofs', '-output', outIso, '-volid', 'cidata', '-joliet', '-rock', seedDir], { stdio: 'ignore' });
+    } else {
+      execFileSync(isoTool, ['-output', outIso, '-volid', 'cidata', '-joliet', '-rock', seedDir], { stdio: 'ignore' });
+    }
+    return fs.existsSync(outIso) ? outIso : null;
+  } catch (err) {
+    appendLog('WARN', `cloud-init seed generation skipped: ${err.message}`, vmId);
+    return null;
+  } finally {
+    try { fs.rmSync(seedDir, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+}
+
 function createDiskImage(diskPath, format, sizeGb) {
   return new Promise((resolve, reject) => {
     const qemuImg = whichBinary('qemu-img');
@@ -611,6 +650,9 @@ function buildQemuArgs(vm) {
     args.push('-boot', 'order=dc');
   } else {
     args.push('-boot', 'order=c');
+  }
+  if (vm.seedIsoPath && fs.existsSync(vm.seedIsoPath)) {
+    args.push('-drive', `file=${vm.seedIsoPath},media=cdrom,readonly=on,if=virtio`);
   }
 
   const fwd = vm.sshForwardPort ? `,hostfwd=tcp:127.0.0.1:${Number(vm.sshForwardPort)}-:22` : '';
@@ -836,11 +878,29 @@ const server = http.createServer(async (req, res) => {
       const id = 'vm_' + crypto.randomUUID().slice(0, 8);
       const diskFormat = body.diskFormat === 'raw' ? 'raw' : 'qcow2';
       const diskGb = Math.max(1, Math.min(512, Number(body.diskGb) || 16));
-      const diskPath = path.join(DIRS.disks, `${safeId(name)}_${id}.${diskFormat}`);
+      const requestedExisting = body.existingDiskPath && typeof body.existingDiskPath === 'string'
+        ? path.resolve(body.existingDiskPath)
+        : null;
+      const existingDisk = requestedExisting && isInsideRoot(requestedExisting) && requestedExisting.startsWith(path.resolve(DIRS.disks) + path.sep)
+        ? requestedExisting
+        : null;
+      const diskPath = existingDisk || path.join(DIRS.disks, `${safeId(name)}_${id}.${diskFormat}`);
 
       const task = createTask('CREATE_VM', `Create VM: ${name}`, body.autoStart ? 3 : 2);
-      updateTask(task, { completedSteps: 0, message: `Creating ${diskGb}G ${diskFormat.toUpperCase()} disk...` });
-      await createDiskImage(diskPath, diskFormat, diskGb);
+      if (existingDisk) {
+        updateTask(task, { completedSteps: 1, message: `Using existing disk image ${path.basename(existingDisk)}` });
+      } else {
+        updateTask(task, { completedSteps: 0, message: `Creating ${diskGb}G ${diskFormat.toUpperCase()} disk...` });
+        await createDiskImage(diskPath, diskFormat, diskGb);
+      }
+
+      const needsCloudSeed = Boolean(body.cloudInitSeed) || /generic|cloudimg/i.test(path.basename(diskPath));
+      const seedIsoPath = needsCloudSeed
+        ? buildCloudInitSeedIso(id, name, safeId(body.cloudInitUser || 'moonvm', 'moonvm'), String(body.cloudInitPass || 'moonvm'))
+        : null;
+      if (seedIsoPath) {
+        appendLog('INFO', `Created cloud-init seed ISO (${path.basename(seedIsoPath)}) — login moonvm/moonvm or root/moonvm`, id);
+      }
 
       const vm = {
         id,
@@ -853,6 +913,7 @@ const server = http.createServer(async (req, res) => {
         diskFormat,
         diskGb,
         isoPath: body.isoPath && fs.existsSync(body.isoPath) ? body.isoPath : null,
+        seedIsoPath,
         firmware: body.firmware === 'BIOS' ? 'BIOS' : 'UEFI',
         headless: Boolean(body.headless),
         audioEnabled: Boolean(body.audioEnabled),

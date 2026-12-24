@@ -138,7 +138,7 @@ fun OsLibraryScreen(
     val localTel by viewModel.localTelemetry.collectAsStateWithLifecycle()
 
     val hostArch = sysInfo?.arch ?: localTel.arch
-    var familyFilter by rememberSaveable { mutableStateOf("ALL") }
+    var familyFilter by rememberSaveable { mutableStateOf("IMG") }
     var archOnlyNative by rememberSaveable { mutableStateOf(false) }
     var selectedEntry by remember { mutableStateOf<OsCatalogEntry?>(null) }
     var showUrlDownloadDialog by remember { mutableStateOf(false) }
@@ -150,6 +150,7 @@ fun OsLibraryScreen(
                 when (familyFilter) {
                     "ALL" -> true
                     "IMG" -> it.imageFormat.lowercase() != "iso"
+                    "ISO" -> it.imageFormat.lowercase() == "iso" && it.family == OsFamily.LINUX
                     else -> it.family.name == familyFilter
                 }
             }
@@ -287,10 +288,10 @@ fun OsLibraryScreen(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                FilterChip(selected = familyFilter == "ALL", onClick = { familyFilter = "ALL" }, label = { Text("All (${OsCatalog.entries.size})") })
-                FilterChip(selected = familyFilter == OsFamily.LINUX.name, onClick = { familyFilter = OsFamily.LINUX.name }, label = { Text("Linux") })
-                FilterChip(selected = familyFilter == "IMG", onClick = { familyFilter = "IMG" }, label = { Text("IMG / QCOW2") })
+                FilterChip(selected = familyFilter == "IMG", onClick = { familyFilter = "IMG" }, label = { Text("Cloud IMG/QCOW2 (Default)") })
+                FilterChip(selected = familyFilter == "ISO", onClick = { familyFilter = "ISO" }, label = { Text("ISOs (Slow)") })
                 FilterChip(selected = familyFilter == OsFamily.WINDOWS.name, onClick = { familyFilter = OsFamily.WINDOWS.name }, label = { Text("Windows") })
+                FilterChip(selected = familyFilter == "ALL", onClick = { familyFilter = "ALL" }, label = { Text("All (${OsCatalog.entries.size})") })
                 FilterChip(selected = archOnlyNative, onClick = { archOnlyNative = !archOnlyNative }, label = { Text("Native Arch Only") })
             }
         }
@@ -319,6 +320,34 @@ fun OsLibraryScreen(
                     )
                 }
                 Spacer(Modifier.height(6.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (entry.verifiedOfficial) {
+                        StatusPill(
+                            label = "VERIFIED",
+                            dotColor = StatusRunning,
+                            containerColor = StatusRunningContainer
+                        )
+                    }
+                    Text(
+                        entry.sourceLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                entry.defaultLogin?.let { login ->
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "Login: $login",
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
+                        color = if (login.contains("required", ignoreCase = true)) StatusWarning else StatusRunning
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
                 Text(entry.installNote, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
                 Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -362,9 +391,21 @@ fun OsLibraryScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (isDiskImage) {
                         Text(
-                            "Downloads ${entry.isoFilename} directly to ~/MoonVM/VirtualDisks/ via the Termux Local Automation Server.",
+                            "Downloads ${entry.isoFilename} directly to ~/MoonVM/VirtualDisks/ and registers a ready-to-boot VM (no slow ISO setup).",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextSecondary
+                        )
+                        entry.defaultLogin?.let { login ->
+                            Text(
+                                "Default Login: $login",
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
+                                color = if (login.contains("required", ignoreCase = true)) StatusWarning else StatusRunning
+                            )
+                        }
+                        Text(
+                            "Source: ${entry.sourceLabel}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = LuminousCyan
                         )
                         Text(
                             entry.installNote,

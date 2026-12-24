@@ -1323,7 +1323,10 @@ class MoonVmViewModel(
     ) {
         val url = customUrl?.trim()?.takeIf { it.isNotEmpty() } ?: entry.officialIsoUrl
         if (url.isNullOrBlank()) {
-            notify("Please provide an official HTTPS ISO URL for ${entry.name}")
+            notify(
+                if (entry.isoIndexUrl != null) "Use Auto Setup (Step 4) to auto-resolve the latest ${entry.name} URL."
+                else "Please provide an official HTTPS ISO URL for ${entry.name}"
+            )
             return
         }
         viewModelScope.launch {
@@ -1340,7 +1343,24 @@ class MoonVmViewModel(
             dlRes.onSuccess { taskId ->
                 addLog(LogCategory.SETUP, LogLevel.INFO, "Queued ${entry.imageFormat.uppercase()} download for ${entry.name} (task $taskId)")
                 if (isDiskImage) {
-                    notify("Downloading ${entry.isoFilename} to ~/MoonVM/VirtualDisks/. Check Automation for progress.")
+                    val loginMsg = entry.defaultLogin?.let { " • Login: $it" }.orEmpty()
+                    val diskPath = "${sys.storageRoot.trimEnd('/')}/VirtualDisks/${entry.isoFilename}"
+                    val needsSeed = entry.isoFilename.contains("generic", ignoreCase = true) ||
+                        entry.isoFilename.contains("cloudimg", ignoreCase = true)
+                    localApi.createVm(
+                        name = vmName.trim().ifEmpty { entry.name },
+                        osPreset = entry.name,
+                        architecture = entry.architecture,
+                        cpuCores = cpuCores,
+                        ramMb = ramMb,
+                        diskGb = diskGb,
+                        isoPath = null,
+                        firmware = entry.firmware,
+                        autoStart = false,
+                        existingDiskPath = diskPath,
+                        cloudInitSeed = needsSeed
+                    )
+                    notify("Downloading ${entry.isoFilename} to VirtualDisks$loginMsg")
                     localApi.refreshAll()
                     return@onSuccess
                 }
@@ -1576,7 +1596,7 @@ class MoonVmViewModel(
             diskPath = diskPath,
             diskFormat = DiskFormat.QCOW2.name,
             isoPath = isoPath,
-            bootOrder = "dc",
+            bootOrder = if (isoPath.isBlank()) "c" else "dc",
             firmware = entry.firmware,
             networkMode = match?.networkMode ?: "USER",
             portForwards = match?.portForwards ?: "2222:22",
@@ -1589,7 +1609,8 @@ class MoonVmViewModel(
             status = VmStatus.STOPPED.name
         )
         saveVm(vm, existingId = match?.id)
-        addLog(LogCategory.SETUP, LogLevel.INFO, "Auto-configured VM '$cleanName' ($diskPath + $isoPath)")
+        val loginNote = entry.defaultLogin?.let { " | Login: $it" }.orEmpty()
+        addLog(LogCategory.SETUP, LogLevel.INFO, "Auto-configured VM '$cleanName' ($diskPath${if (isoPath.isNotBlank()) " + $isoPath" else ""})$loginNote")
     }
 
     fun runAutoCustomCommand(host: HostProfile, command: String) {

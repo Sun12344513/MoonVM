@@ -313,7 +313,9 @@ class LocalAutomationClient {
         isoPath: String?,
         firmware: String = "UEFI",
         headless: Boolean = false,
-        autoStart: Boolean = true
+        autoStart: Boolean = true,
+        existingDiskPath: String? = null,
+        cloudInitSeed: Boolean = false
     ): Result<LocalVmRecord> = postAction(
         "/api/vms/create",
         JSONObject()
@@ -324,6 +326,8 @@ class LocalAutomationClient {
             .put("ramMb", ramMb)
             .put("diskGb", diskGb)
             .put("isoPath", isoPath ?: JSONObject.NULL)
+            .put("existingDiskPath", existingDiskPath ?: JSONObject.NULL)
+            .put("cloudInitSeed", cloudInitSeed)
             .put("firmware", firmware)
             .put("headless", headless)
             .put("autoStart", autoStart)
