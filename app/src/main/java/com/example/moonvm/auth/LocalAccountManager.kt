@@ -1,0 +1,223 @@
+package com.example.moonvm.auth
+
+import android.content.Context
+import android.util.Base64
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONArray
+import org.json.JSONObject
+import java.security.MessageDigest
+import java.security.SecureRandom
+
+enum class MoonVmAccountRole(val cliName: String, val label: String, val description: String) {
+    USER("user", "User", "Standard workspace access inside MoonVM & In-App VMs"),
+    ADMINISTRATOR("administrator", "Administrator", "Full VM, storage, network & account management"),
+    ROOT("root", "Root", "Unrestricted superuser identity for system & VM shells")
+}
+
+data class LocalAccount(
+    val id: String,
+    val username: String,
+    val email: String,
+    val role: MoonVmAccountRole,
+    val passwordHash: String,
+    val passwordSalt: String,
+    val verified: Boolean = true,
+    val createdAtMs: Long = System.currentTimeMillis()
+)
+
+data class UsernameCheckResult(
+    val valid: Boolean,
+    val error: String? = null
+)
+
+object AccountValidator {
+    // 3..20 chars, ASCII letters/digits, optional single underscore strictly between alphanumerics.
+    // Allows: moon_vn, Moon_VN, user123, Abc
+    // Rejects: _ghd, gdy_, yeh_hshe_jejs, a__b, moon-vn, spaces, <3 or >20 chars
+    private val usernameRegex = Regex("^(?=[A-Za-z0-9_]{3,20}$)[A-Za-z0-9]+(?:_[A-Za-z0-9]+)?$")
+    private val emailRegex = Regex("^[A-Za-z0-9._%+\\-]+@[A-Za-z0-9.\\-]+\\.[A-Za-z]{2,}$")
+
+    fun validateUsername(raw: String): UsernameCheckResult {
+        val u = raw.trim()
+        return when {
+            u.isEmpty() -> UsernameCheckResult(false, "Username is required")
+            u.length < 3 -> UsernameCheckResult(false, "Minimum 3 characters (e.g. moon_vn)")
+            u.length > 20 -> UsernameCheckResult(false, "Maximum 20 characters")
+            u.any { !it.isLetterOrDigit() || it.code > 127 } && u.any { it != '_' && (!it.isLetterOrDigit() || it.code > 127) } ->
+                UsernameCheckResult(false, "Only English letters (A-Z, a-z), digits (0-9), and one '_' allowed")
+            u.startsWith("_") -> UsernameCheckResult(false, "Cannot start with '_' (e.g. _ghd is invalid)")
+            u.endsWith("_") -> UsernameCheckResult(false, "Cannot end with '_' (e.g. gdy_ is invalid)")
+            u.count { it == '_' } > 1 -> UsernameCheckResult(false, "Only one '_' allowed (e.g. yeh_hshe_jejs is invalid)")
+            !usernameRegex.matches(u) -> UsernameCheckResult(false, "Invalid format. Example: moon_vn or Moon_VN")
+            else -> UsernameCheckResult(true, null)
+        }
+    }
+
+    fun validateEmail(raw: String): String? {
+        val e = raw.trim()
+        return if (emailRegex.matches(e)) null else "Enter a valid email address"
+    }
+
+    fun generateCaptcha(length: Int = 6): String {
+        val alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+        val rng = SecureRandom()
+        return buildString {
+            repeat(length) {
+                append(alphabet[rng.nextInt(alphabet.length)])
+            }
+        }
+    }
+
+    fun generateVerificationCode(): String {
+        val rng = SecureRandom()
+        val num = rng.nextInt(900_000) + 100_000
+        return num.toString()
+    }
+}
+
+/**
+ * Local-first account store supporting Root, Administrator, and User identities.
+ * Passwords are stored strictly as salted SHA-256 hashes (never plaintext).
+ */
+class LocalAccountManager(context: Context) {
+    private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val rng = SecureRandom()
+
+    private val _accounts = MutableStateFlow(loadAccounts())
+    val accounts: StateFlow<List<LocalAccount>> = _accounts.asStateFlow()
+
+    private val _activeAccountId = MutableStateFlow(prefs.getString(KEY_ACTIVE_ID, null))
+    val activeAccountId: StateFlow<String?> = _activeAccountId.asStateFlow()
+
+    fun activeAccount(): LocalAccount? {
+        val list = _accounts.value
+        val activeId = _activeAccountId.value
+        return list.firstOrNull { it.id == activeId } ?: list.firstOrNull()
+    }
+
+    fun createAccount(
+        username: String,
+        email: String,
+        password: String,
+        role: MoonVmAccountRole
+    ): Result<LocalAccount> {
+        val cleanUser = username.trim()
+        val cleanEmail = email.trim()
+        val userCheck = AccountValidator.validateUsername(cleanUser)
+        if (!userCheck.valid) return Result.failure(IllegalArgumentException(userCheck.error ?: "Invalid username"))
+        val emailErr = AccountValidator.validateEmail(cleanEmail)
+        if (emailErr != null) return Result.failure(IllegalArgumentException(emailErr))
+        if (password.length < 6) {
+            return Result.failure(IllegalArgumentException("Password must be at least 6 characters"))
+        }
+        if (_accounts.value.any { it.username.equals(cleanUser, ignoreCase = true) }) {
+            return Result.failure(IllegalArgumentException("Username '$cleanUser' already exists"))
+        }
+        if (_accounts.value.any { it.email.equals(cleanEmail, ignoreCase = true) }) {
+            return Result.failure(IllegalArgumentException("Email '$cleanEmail' is already registered"))
+        }
+
+        val saltBytes = ByteArray(16).also { rng.nextBytes(it) }
+        val salt = Base64.encodeToString(saltBytes, Base64.NO_WRAP)
+        val hash = hashPassword(password, salt)
+        val account = LocalAccount(
+            id = "acc_" + java.util.UUID.randomUUID().toString().take(8),
+            username = cleanUser,
+            email = cleanEmail,
+            role = role,
+            passwordHash = hash,
+            passwordSalt = salt,
+            verified = true,
+            createdAtMs = System.currentTimeMillis()
+        )
+        val next = _accounts.value + account
+        saveAccounts(next)
+        _accounts.value = next
+        setActiveAccount(account.id)
+        return Result.success(account)
+    }
+
+    fun verifyPassword(account: LocalAccount, password: String): Boolean =
+        hashPassword(password, account.passwordSalt) == account.passwordHash
+
+    fun setActiveAccount(id: String?) {
+        _activeAccountId.value = id
+        prefs.edit().putString(KEY_ACTIVE_ID, id).apply()
+    }
+
+    fun updateRole(accountId: String, role: MoonVmAccountRole) {
+        val next = _accounts.value.map { if (it.id == accountId) it.copy(role = role) else it }
+        saveAccounts(next)
+        _accounts.value = next
+    }
+
+    fun deleteAccount(accountId: String) {
+        val next = _accounts.value.filterNot { it.id == accountId }
+        saveAccounts(next)
+        _accounts.value = next
+        if (_activeAccountId.value == accountId) {
+            setActiveAccount(next.firstOrNull()?.id)
+        }
+    }
+
+    fun deleteAllAccounts() {
+        saveAccounts(emptyList())
+        _accounts.value = emptyList()
+        setActiveAccount(null)
+    }
+
+    private fun hashPassword(password: String, saltBase64: String): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        md.update(saltBase64.toByteArray(Charsets.UTF_8))
+        val digest = md.digest(password.toByteArray(Charsets.UTF_8))
+        return Base64.encodeToString(digest, Base64.NO_WRAP)
+    }
+
+    private fun loadAccounts(): List<LocalAccount> {
+        val raw = prefs.getString(KEY_ACCOUNTS, null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).map { i ->
+                val o = arr.getJSONObject(i)
+                val roleName = o.optString("role", MoonVmAccountRole.USER.name)
+                val role = MoonVmAccountRole.entries.firstOrNull { it.name == roleName } ?: MoonVmAccountRole.USER
+                LocalAccount(
+                    id = o.optString("id"),
+                    username = o.optString("username"),
+                    email = o.optString("email"),
+                    role = role,
+                    passwordHash = o.optString("passwordHash"),
+                    passwordSalt = o.optString("passwordSalt"),
+                    verified = o.optBoolean("verified", true),
+                    createdAtMs = o.optLong("createdAtMs", System.currentTimeMillis())
+                )
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun saveAccounts(list: List<LocalAccount>) {
+        val arr = JSONArray()
+        list.forEach { acc ->
+            arr.put(
+                JSONObject()
+                    .put("id", acc.id)
+                    .put("username", acc.username)
+                    .put("email", acc.email)
+                    .put("role", acc.role.name)
+                    .put("passwordHash", acc.passwordHash)
+                    .put("passwordSalt", acc.passwordSalt)
+                    .put("verified", acc.verified)
+                    .put("createdAtMs", acc.createdAtMs)
+            )
+        }
+        prefs.edit().putString(KEY_ACCOUNTS, arr.toString()).apply()
+    }
+
+    companion object {
+        private const val PREFS_NAME = "moonvm_local_accounts"
+        private const val KEY_ACCOUNTS = "accounts_json"
+        private const val KEY_ACTIVE_ID = "active_account_id"
+    }
+}

@@ -1,6 +1,9 @@
 package com.example.moonvm.ui.screens
 
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -9,6 +12,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -17,15 +21,22 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.OpenInNew
+import androidx.compose.material.icons.outlined.ArrowUpward
 import androidx.compose.material.icons.outlined.CloudDownload
+import androidx.compose.material.icons.outlined.Folder
+import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -34,18 +45,27 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.moonvm.localapi.MirrorEntry
 import com.example.moonvm.localapi.OsCatalog
 import com.example.moonvm.localapi.OsCatalogEntry
 import com.example.moonvm.localapi.OsFamily
+import kotlinx.coroutines.launch
 import com.example.moonvm.monitor.DeviceTelemetry
 import com.example.moonvm.ui.components.GlassCard
 import com.example.moonvm.ui.components.SectionHeader
@@ -63,24 +83,76 @@ import com.example.ui.theme.StatusWarningContainer
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextSecondary
 
+private data class OsMirrorLink(
+    val title: String,
+    val subtitle: String,
+    val url: String,
+    val browsableDir: Boolean = true
+)
+
+private val DIRECT_OS_MIRRORS = listOf(
+    OsMirrorLink(
+        title = "Debian Cloud (.qcow2 / .img)",
+        subtitle = "Direct index: cdimage.debian.org/cdimage/cloud/",
+        url = "https://cdimage.debian.org/cdimage/cloud/"
+    ),
+    OsMirrorLink(
+        title = "Ubuntu Cloud Images (.img)",
+        subtitle = "Direct index: cloud-images.ubuntu.com/",
+        url = "https://cloud-images.ubuntu.com/"
+    ),
+    OsMirrorLink(
+        title = "Windows 10 Official ISO",
+        subtitle = "Microsoft software download portal",
+        url = "https://www.microsoft.com/software-download/windows10",
+        browsableDir = false
+    ),
+    OsMirrorLink(
+        title = "Windows 11 Official ISO",
+        subtitle = "Microsoft software download portal",
+        url = "https://www.microsoft.com/software-download/windows11",
+        browsableDir = false
+    ),
+    OsMirrorLink(
+        title = "Alpine Linux ARM64 Releases",
+        subtitle = "Fast lightweight ISOs & tarballs",
+        url = "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/"
+    ),
+    OsMirrorLink(
+        title = "CirrOS Cloud Disk (.img)",
+        subtitle = "Tiny Linux test cloud images",
+        url = "https://download.cirros-cloud.net/0.6.2/"
+    )
+)
+
 @Composable
 fun OsLibraryScreen(
     viewModel: MoonVmViewModel,
     onNavigate: (String) -> Unit
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val serverStatus by viewModel.localServerStatus.collectAsStateWithLifecycle()
     val sysInfo by viewModel.localSystemInfo.collectAsStateWithLifecycle()
     val localTasks by viewModel.localTasks.collectAsStateWithLifecycle()
     val localTel by viewModel.localTelemetry.collectAsStateWithLifecycle()
 
     val hostArch = sysInfo?.arch ?: localTel.arch
-    var familyFilter by remember { mutableStateOf("ALL") }
-    var archOnlyNative by remember { mutableStateOf(false) }
+    var familyFilter by rememberSaveable { mutableStateOf("ALL") }
+    var archOnlyNative by rememberSaveable { mutableStateOf(false) }
     var selectedEntry by remember { mutableStateOf<OsCatalogEntry?>(null) }
+    var showUrlDownloadDialog by remember { mutableStateOf(false) }
+    var browseMirrorUrl by remember { mutableStateOf<String?>(null) }
 
     val catalog = remember(familyFilter, archOnlyNative, hostArch) {
         OsCatalog.compatibleWith(hostArch, includeSlowEmulation = !archOnlyNative)
-            .filter { familyFilter == "ALL" || it.family.name == familyFilter }
+            .filter {
+                when (familyFilter) {
+                    "ALL" -> true
+                    "IMG" -> it.imageFormat.lowercase() != "iso"
+                    else -> it.family.name == familyFilter
+                }
+            }
     }
 
     val activeDownloads = localTasks.filter { it.type == "DOWNLOAD_ISO" && it.status == "RUNNING" }
@@ -92,7 +164,17 @@ fun OsLibraryScreen(
         item {
             SectionHeader(
                 title = "OS Library",
-                subtitle = "Choose Linux or Windows — MoonVM downloads ISO, creates QCOW2 & configures QEMU"
+                subtitle = "Download .ISO installers or .IMG / .QCOW2 disk images directly to Termux",
+                trailing = {
+                    OutlinedButton(
+                        onClick = { showUrlDownloadDialog = true },
+                        modifier = Modifier.height(48.dp)
+                    ) {
+                        Icon(Icons.Outlined.CloudDownload, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("URL (.img/.iso)")
+                    }
+                }
             )
         }
 
@@ -148,12 +230,66 @@ fun OsLibraryScreen(
         }
 
         item {
+            GlassCard(modifier = Modifier.fillMaxWidth()) {
+                Text("Direct Cloud Mirror Directories", style = MaterialTheme.typography.titleMedium, color = LuminousCyan)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "Jump directly to official OS directories (Debian Cloud, Ubuntu Cloud, Windows 10/11, Alpine, CirrOS) to browse or download .img / .qcow2 / .iso immediately.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondary
+                )
+                Spacer(Modifier.height(8.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    DIRECT_OS_MIRRORS.forEach { mirror ->
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                            border = BorderStroke(1.dp, GlassBorder),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(mirror.title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(mirror.subtitle, style = MaterialTheme.typography.labelSmall, color = TextMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    if (mirror.browsableDir) {
+                                        OutlinedButton(
+                                            onClick = { browseMirrorUrl = mirror.url },
+                                            modifier = Modifier.height(48.dp).testTag("browse_mirror_${mirror.title.take(10).lowercase().replace(' ', '_')}")
+                                        ) {
+                                            Icon(Icons.Outlined.FolderOpen, null, Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("Browse")
+                                        }
+                                    }
+                                    IconButton(onClick = {
+                                        runCatching {
+                                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(mirror.url)))
+                                        }.onFailure { viewModel.notify("No browser found") }
+                                    }) {
+                                        Icon(Icons.AutoMirrored.Outlined.OpenInNew, contentDescription = "Open ${mirror.title}", tint = LuminousCyan)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 FilterChip(selected = familyFilter == "ALL", onClick = { familyFilter = "ALL" }, label = { Text("All (${OsCatalog.entries.size})") })
                 FilterChip(selected = familyFilter == OsFamily.LINUX.name, onClick = { familyFilter = OsFamily.LINUX.name }, label = { Text("Linux") })
+                FilterChip(selected = familyFilter == "IMG", onClick = { familyFilter = "IMG" }, label = { Text("IMG / QCOW2") })
                 FilterChip(selected = familyFilter == OsFamily.WINDOWS.name, onClick = { familyFilter = OsFamily.WINDOWS.name }, label = { Text("Windows") })
                 FilterChip(selected = archOnlyNative, onClick = { archOnlyNative = !archOnlyNative }, label = { Text("Native Arch Only") })
             }
@@ -171,7 +307,7 @@ fun OsLibraryScreen(
                     Column(Modifier.weight(1f)) {
                         Text(entry.name, style = MaterialTheme.typography.titleMedium)
                         Text(
-                            "${entry.family.label} • ${entry.architecture} • min ${entry.minRamMb} MB RAM • ${entry.minDiskGb} GB disk",
+                            "${entry.imageFormat.uppercase()} • ${entry.family.label} • ${entry.architecture} • min ${entry.minRamMb} MB • ${entry.minDiskGb} GB",
                             style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
                             color = LuminousCyan
                         )
@@ -193,7 +329,13 @@ fun OsLibraryScreen(
                     ) {
                         Icon(Icons.Outlined.CloudDownload, null, Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text(if (entry.requiresUserSuppliedIso) "Configure (BYO ISO)" else "Create & Auto-Install")
+                        Text(
+                            when {
+                                entry.requiresUserSuppliedIso -> "Configure (BYO ISO)"
+                                entry.imageFormat.lowercase() != "iso" -> "Download ${entry.imageFormat.uppercase()}"
+                                else -> "Create & Auto-Install"
+                            }
+                        )
                     }
                 }
             }
@@ -202,6 +344,7 @@ fun OsLibraryScreen(
     }
 
     selectedEntry?.let { entry ->
+        val isDiskImage = entry.imageFormat.lowercase() != "iso"
         var vmName by remember(entry.id) { mutableStateOf(entry.name.replace(" ", "-").take(24)) }
         var ramMb by remember(entry.id) { mutableStateOf(entry.recommendedRamMb.toString()) }
         var cpuCores by remember(entry.id) { mutableStateOf("2") }
@@ -210,44 +353,57 @@ fun OsLibraryScreen(
 
         val availRamMb = ((sysInfo?.ramFreeBytes ?: localTel.ramAvailableBytes ?: 0L) / 1048576L)
         val reqRam = ramMb.toIntOrNull() ?: entry.recommendedRamMb
-        val ramWarn = availRamMb > 0L && reqRam > availRamMb
+        val ramWarn = !isDiskImage && availRamMb > 0L && reqRam > availRamMb
 
         AlertDialog(
             onDismissRequest = { selectedEntry = null },
-            title = { Text("Create ${entry.name} VM") },
+            title = { Text(if (isDiskImage) "Download ${entry.name}" else "Create ${entry.name} VM") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = vmName, onValueChange = { vmName = it }, label = { Text("VM Name") }, singleLine = true)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(value = cpuCores, onValueChange = { cpuCores = it.filter(Char::isDigit) }, label = { Text("vCPU") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true, modifier = Modifier.weight(1f))
-                        OutlinedTextField(value = ramMb, onValueChange = { ramMb = it.filter(Char::isDigit) }, label = { Text("RAM (MB)") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true, modifier = Modifier.weight(1f))
-                    }
-                    OutlinedTextField(value = diskGb, onValueChange = { diskGb = it.filter(Char::isDigit) }, label = { Text("QCOW2 Disk (GB)") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true)
-                    if (entry.requiresUserSuppliedIso) {
-                        OutlinedTextField(
-                            value = customUrl,
-                            onValueChange = { customUrl = it },
-                            label = { Text("Official HTTPS ISO URL") },
-                            placeholder = { Text("https://...") },
-                            singleLine = true
-                        )
-                    }
-                    if (ramWarn) {
+                    if (isDiskImage) {
                         Text(
-                            "Warning: Requested $reqRam MB exceeds available RAM ($availRamMb MB).",
+                            "Downloads ${entry.isoFilename} directly to ~/MoonVM/VirtualDisks/ via the Termux Local Automation Server.",
                             style = MaterialTheme.typography.bodySmall,
-                            color = StatusError
+                            color = TextSecondary
                         )
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Icon(Icons.Outlined.Memory, null, tint = LuminousCyan, modifier = Modifier.size(16.dp))
-                        Text("Step pipeline: Download ISO → SHA-256 → Create QCOW2 → Attach & Boot", style = MaterialTheme.typography.labelSmall, color = TextMuted)
+                        Text(
+                            entry.installNote,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextMuted
+                        )
+                    } else {
+                        OutlinedTextField(value = vmName, onValueChange = { vmName = it }, label = { Text("VM Name") }, singleLine = true)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(value = cpuCores, onValueChange = { cpuCores = it.filter(Char::isDigit) }, label = { Text("vCPU") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true, modifier = Modifier.weight(1f))
+                            OutlinedTextField(value = ramMb, onValueChange = { ramMb = it.filter(Char::isDigit) }, label = { Text("RAM (MB)") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true, modifier = Modifier.weight(1f))
+                        }
+                        OutlinedTextField(value = diskGb, onValueChange = { diskGb = it.filter(Char::isDigit) }, label = { Text("QCOW2 Disk (GB)") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true)
+                        if (entry.requiresUserSuppliedIso) {
+                            OutlinedTextField(
+                                value = customUrl,
+                                onValueChange = { customUrl = it },
+                                label = { Text("Official HTTPS ISO URL") },
+                                placeholder = { Text("https://...") },
+                                singleLine = true
+                            )
+                        }
+                        if (ramWarn) {
+                            Text(
+                                "Warning: Requested $reqRam MB exceeds available RAM ($availRamMb MB).",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = StatusError
+                            )
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Icon(Icons.Outlined.Memory, null, tint = LuminousCyan, modifier = Modifier.size(16.dp))
+                            Text("Step pipeline: Download ISO → SHA-256 → Create QCOW2 → Attach & Boot", style = MaterialTheme.typography.labelSmall, color = TextMuted)
+                        }
                     }
                 }
             },
             confirmButton = {
                 Button(
-                    enabled = vmName.isNotBlank() && (!entry.requiresUserSuppliedIso || customUrl.startsWith("https://")),
+                    enabled = isDiskImage || (vmName.isNotBlank() && (!entry.requiresUserSuppliedIso || customUrl.startsWith("https://"))),
                     onClick = {
                         viewModel.startOsAutoInstall(
                             entry = entry,
@@ -260,9 +416,205 @@ fun OsLibraryScreen(
                         selectedEntry = null
                         onNavigate("automation")
                     }
-                ) { Text("Create VM") }
+                ) { Text(if (isDiskImage) "Download ${entry.imageFormat.uppercase()}" else "Create VM") }
             },
             dismissButton = { TextButton(onClick = { selectedEntry = null }) { Text("Cancel") } }
+        )
+    }
+
+    if (showUrlDownloadDialog) {
+        var dlUrl by remember { mutableStateOf("") }
+        var dlName by remember { mutableStateOf("") }
+        var saveToDisks by remember { mutableStateOf(true) }
+        AlertDialog(
+            onDismissRequest = { showUrlDownloadDialog = false },
+            title = { Text("Download Image (.img / .qcow2 / .iso)") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = dlUrl,
+                        onValueChange = {
+                            dlUrl = it
+                            if (it.endsWith(".iso", ignoreCase = true)) saveToDisks = false
+                            else if (it.endsWith(".img", ignoreCase = true) || it.endsWith(".qcow2", ignoreCase = true)) saveToDisks = true
+                        },
+                        label = { Text("HTTPS Image URL") },
+                        placeholder = { Text("https://.../disk.img or .iso") },
+                        singleLine = true
+                    )
+                    OutlinedTextField(
+                        value = dlName,
+                        onValueChange = { dlName = it },
+                        label = { Text("Filename (optional)") },
+                        placeholder = { Text("Auto-detected from URL") },
+                        singleLine = true
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = saveToDisks,
+                            onClick = { saveToDisks = true },
+                            label = { Text("VirtualDisks (.img/.qcow2)") }
+                        )
+                        FilterChip(
+                            selected = !saveToDisks,
+                            onClick = { saveToDisks = false },
+                            label = { Text("ISOs (.iso)") }
+                        )
+                    }
+                    Text(
+                        "Saves directly to ~/MoonVM/${if (saveToDisks) "VirtualDisks" else "ISOs"}/ via Termux Local API.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextMuted
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = dlUrl.trim().startsWith("https://"),
+                    onClick = {
+                        viewModel.downloadImageUrlToLocal(dlUrl, dlName, saveToDisks)
+                        showUrlDownloadDialog = false
+                        onNavigate("automation")
+                    }
+                ) { Text("Download") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showUrlDownloadDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
+    browseMirrorUrl?.let { startUrl ->
+        var currentUrl by remember(startUrl) { mutableStateOf(startUrl) }
+        val urlHistory = remember(startUrl) { mutableStateListOf<String>() }
+        var entries by remember(startUrl) { mutableStateOf<List<MirrorEntry>>(emptyList()) }
+        var loading by remember(startUrl) { mutableStateOf(false) }
+        var errMsg by remember(startUrl) { mutableStateOf<String?>(null) }
+
+        fun loadDir(url: String) {
+            loading = true
+            errMsg = null
+            scope.launch {
+                viewModel.browseMirrorDirectory(url)
+                    .onSuccess { (resolved, list) ->
+                        currentUrl = resolved
+                        entries = list
+                    }
+                    .onFailure { err ->
+                        errMsg = err.message ?: "Failed to fetch mirror index (make sure Termux Local API is online & updated)"
+                    }
+                loading = false
+            }
+        }
+
+        LaunchedEffect(startUrl) { loadDir(startUrl) }
+
+        AlertDialog(
+            onDismissRequest = { browseMirrorUrl = null },
+            title = { Text("Mirror Directory Browser") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (urlHistory.isNotEmpty()) {
+                            IconButton(onClick = {
+                                val prev = urlHistory.removeAt(urlHistory.lastIndex)
+                                loadDir(prev)
+                            }) {
+                                Icon(Icons.Outlined.ArrowUpward, contentDescription = "Parent directory", tint = LuminousCyan)
+                            }
+                        }
+                        Text(
+                            currentUrl,
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
+                            color = LuminousCyan,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    when {
+                        loading -> Row(Modifier.fillMaxWidth().padding(16.dp), horizontalArrangement = Arrangement.Center) {
+                            CircularProgressIndicator(color = LuminousCyan, modifier = Modifier.size(28.dp))
+                        }
+                        errMsg != null -> Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(errMsg.orEmpty(), style = MaterialTheme.typography.bodySmall, color = StatusError)
+                            OutlinedButton(
+                                onClick = {
+                                    runCatching {
+                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(currentUrl)))
+                                    }
+                                },
+                                modifier = Modifier.height(48.dp)
+                            ) {
+                                Icon(Icons.AutoMirrored.Outlined.OpenInNew, null, Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Open in Browser")
+                            }
+                        }
+                        entries.isEmpty() -> Text("No downloadable files found in this directory.", style = MaterialTheme.typography.bodySmall, color = TextMuted)
+                        else -> Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 320.dp)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            entries.forEach { item ->
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+                                    border = BorderStroke(1.dp, GlassBorder),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            if (item.isDir) {
+                                                urlHistory.add(currentUrl)
+                                                loadDir(item.url)
+                                            } else {
+                                                val isIso = item.name.endsWith(".iso", ignoreCase = true)
+                                                viewModel.downloadImageUrlToLocal(item.url, item.name, saveToDisks = !isIso)
+                                                browseMirrorUrl = null
+                                                onNavigate("automation")
+                                            }
+                                        }
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Icon(
+                                            if (item.isDir) Icons.Outlined.Folder else Icons.Outlined.CloudDownload,
+                                            contentDescription = null,
+                                            tint = if (item.isDir) LuminousCyan else StatusRunning,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Text(
+                                            item.name,
+                                            style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFamily),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                OutlinedButton(
+                    onClick = {
+                        runCatching {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(currentUrl)))
+                        }
+                    },
+                    modifier = Modifier.height(48.dp)
+                ) { Text("Open in Browser") }
+            },
+            dismissButton = {
+                TextButton(onClick = { browseMirrorUrl = null }, modifier = Modifier.height(48.dp)) { Text("Close") }
+            }
         )
     }
 }

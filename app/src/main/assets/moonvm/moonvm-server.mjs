@@ -21,6 +21,7 @@ const DIRS = {
   root: ROOT_DIR,
   disks: path.join(ROOT_DIR, 'VirtualDisks'),
   isos: path.join(ROOT_DIR, 'ISOs'),
+  shared: path.join(ROOT_DIR, 'Shared'),
   snapshots: path.join(ROOT_DIR, 'Snapshots'),
   logs: path.join(ROOT_DIR, 'logs'),
   config: path.join(ROOT_DIR, 'config'),
@@ -32,8 +33,10 @@ const SERVER_LOG = path.join(DIRS.logs, 'automation-server.log');
 const ALLOWED_ISO_HOSTS = new Set([
   'cdimage.debian.org',
   'deb.debian.org',
+  'cloud.debian.org',
   'releases.ubuntu.com',
   'cdimage.ubuntu.com',
+  'cloud-images.ubuntu.com',
   'dl-cdn.alpinelinux.org',
   'download.fedoraproject.org',
   'geo.mirror.pkgbuild.com',
@@ -117,6 +120,80 @@ function isInsideRoot(targetPath) {
   const resolved = path.resolve(targetPath);
   const rootResolved = path.resolve(ROOT_DIR);
   return resolved === rootResolved || resolved.startsWith(rootResolved + path.sep);
+}
+
+function resolveUserPath(rawPath) {
+  let clean = String(rawPath || '').trim() || DIRS.shared;
+  if (clean === '~') clean = os.homedir();
+  else if (clean.startsWith('~/')) clean = path.join(os.homedir(), clean.slice(2));
+  const resolved = path.resolve(clean);
+  const homeResolved = path.resolve(os.homedir());
+  const rootResolved = path.resolve(ROOT_DIR);
+  const ok =
+    resolved === homeResolved ||
+    resolved.startsWith(homeResolved + path.sep) ||
+    resolved === rootResolved ||
+    resolved.startsWith(rootResolved + path.sep);
+  if (!ok) throw new Error('Path must stay inside your Termux home (~) or ~/MoonVM directory.');
+  return resolved;
+}
+
+function fetchMirrorDirectory(dirUrl, redirectsLeft = 4) {
+  return new Promise((resolve, reject) => {
+    let parsed;
+    try {
+      parsed = new URL(dirUrl);
+    } catch {
+      return reject(new Error('Invalid mirror URL'));
+    }
+    if (parsed.protocol !== 'https:') {
+      return reject(new Error('Only HTTPS mirror directories are allowed.'));
+    }
+    const req = https.get(parsed, { headers: { 'User-Agent': 'MoonVM/2.0' }, timeout: 12000 }, (res) => {
+      if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location && redirectsLeft > 0) {
+        res.resume();
+        const nextUrl = new URL(res.headers.location, parsed).toString();
+        return resolve(fetchMirrorDirectory(nextUrl, redirectsLeft - 1));
+      }
+      if (res.statusCode !== 200) {
+        res.resume();
+        return reject(new Error(`Mirror returned HTTP ${res.statusCode}`));
+      }
+      let html = '';
+      res.on('data', (c) => {
+        if (html.length < 512000) html += c.toString('utf8');
+      });
+      res.on('end', () => {
+        const entries = [];
+        const seen = new Set();
+        const re = /href="([^"?#]+)"/gi;
+        let m;
+        while ((m = re.exec(html)) !== null) {
+          const href = m[1];
+          if (href.startsWith('../') || href === '/' || href.startsWith('http://')) continue;
+          const isDir = href.endsWith('/');
+          const isImage = /\.(img|qcow2|iso|raw|xz|gz)$/i.test(href);
+          if (!isDir && !isImage) continue;
+          let fullUrl;
+          try {
+            fullUrl = new URL(href, parsed).toString();
+          } catch { continue; }
+          if (seen.has(fullUrl)) continue;
+          seen.add(fullUrl);
+          entries.push({
+            name: decodeURIComponent(href.replace(/\/$/, '')),
+            url: fullUrl,
+            isDir,
+          });
+        }
+        resolve({ url: parsed.toString(), entries: entries.slice(0, 120) });
+      });
+    });
+    req.on('error', reject);
+    req.on('timeout', () => {
+      req.destroy(new Error('Mirror request timed out'));
+    });
+  });
 }
 
 function whichBinary(name) {
@@ -344,18 +421,21 @@ function sendQmpCommand(port, executeCmd) {
   });
 }
 
-function downloadIsoStreaming(urlStr, filename, expectedSha256, allowAnyHttps = false) {
+function downloadIsoStreaming(urlStr, filename, expectedSha256, allowAnyHttps = false, targetDir = 'isos') {
   const parsed = new URL(urlStr);
   if (parsed.protocol !== 'https:') {
-    throw new Error('Only HTTPS ISO downloads are permitted.');
+    throw new Error('Only HTTPS image downloads are permitted.');
   }
   if (!allowAnyHttps && !ALLOWED_ISO_HOSTS.has(parsed.hostname)) {
     throw new Error(`Host '${parsed.hostname}' is not in the trusted OS mirror allowlist.`);
   }
-  const safeName = safeId(filename, 'image.iso');
-  const destPath = path.join(DIRS.isos, safeName);
+  const isDiskTarget = targetDir === 'disks';
+  const baseDir = isDiskTarget ? DIRS.disks : DIRS.isos;
+  const fallbackName = isDiskTarget ? 'image.img' : 'image.iso';
+  const safeName = safeId(filename, fallbackName);
+  const destPath = path.join(baseDir, safeName);
   const partPath = destPath + '.part';
-  const task = createTask('DOWNLOAD_ISO', `Download ISO: ${safeName}`, 100);
+  const task = createTask('DOWNLOAD_ISO', `Download ${isDiskTarget ? 'Image' : 'ISO'}: ${safeName}`, 100);
   const ctrl = { cancelled: false, req: null };
   activeDownloads.set(task.id, ctrl);
 
@@ -549,6 +629,12 @@ function buildQemuArgs(vm) {
     }
   }
 
+  if (vm.audioEnabled) {
+    args.push('-audiodev', 'pa,id=snd0,server=tcp:127.0.0.1:4713');
+    args.push('-device', 'ich9-intel-hda');
+    args.push('-device', 'hda-duplex,audiodev=snd0');
+  }
+
   args.push('-qmp', `tcp:127.0.0.1:${Number(vm.qmpPort)},server,nowait`);
   return args;
 }
@@ -733,7 +819,8 @@ const server = http.createServer(async (req, res) => {
       if (!body.url || !body.filename) {
         return sendJson(res, 400, { error: 'url and filename are required' });
       }
-      const started = downloadIsoStreaming(body.url, body.filename, body.sha256 || null, Boolean(body.allowCustomHttps));
+      const targetDir = body.targetDir === 'disks' ? 'disks' : 'isos';
+      const started = downloadIsoStreaming(body.url, body.filename, body.sha256 || null, Boolean(body.allowCustomHttps), targetDir);
       return sendJson(res, 202, started);
     }
 
@@ -768,6 +855,7 @@ const server = http.createServer(async (req, res) => {
         isoPath: body.isoPath && fs.existsSync(body.isoPath) ? body.isoPath : null,
         firmware: body.firmware === 'BIOS' ? 'BIOS' : 'UEFI',
         headless: Boolean(body.headless),
+        audioEnabled: Boolean(body.audioEnabled),
         vncPort: allocatePort(5900, 'vncPort'),
         qmpPort: allocatePort(4444, 'qmpPort'),
         sshForwardPort: allocatePort(2222, 'sshForwardPort'),
@@ -926,6 +1014,99 @@ const server = http.createServer(async (req, res) => {
       const dl = activeDownloads.get(body.taskId);
       if (dl) { dl.cancelled = true; dl.req?.destroy(); }
       return sendJson(res, 200, { ok: Boolean(dl) });
+    }
+
+    if (req.method === 'GET' && p === '/api/mirrors/list') {
+      const targetUrl = urlObj.searchParams.get('url') || 'https://cdimage.debian.org/cdimage/cloud/';
+      const data = await fetchMirrorDirectory(targetUrl);
+      return sendJson(res, 200, data);
+    }
+
+    if (req.method === 'GET' && p === '/api/files/list') {
+      const targetDir = resolveUserPath(urlObj.searchParams.get('path') || DIRS.shared);
+      fs.mkdirSync(targetDir, { recursive: true });
+      const items = fs.readdirSync(targetDir).map((name) => {
+        const full = path.join(targetDir, name);
+        const st = fs.statSync(full);
+        return {
+          name,
+          path: full,
+          isDirectory: st.isDirectory(),
+          sizeBytes: st.size,
+          modifiedMs: Math.round(st.mtimeMs),
+        };
+      }).sort((a, b) => Number(b.isDirectory) - Number(a.isDirectory) || a.name.localeCompare(b.name));
+      return sendJson(res, 200, { dir: targetDir, files: items });
+    }
+
+    if (req.method === 'POST' && p === '/api/files/upload') {
+      const destPath = resolveUserPath(urlObj.searchParams.get('path') || '');
+      fs.mkdirSync(path.dirname(destPath), { recursive: true });
+      const out = fs.createWriteStream(destPath);
+      let total = 0;
+      await new Promise((resolve, reject) => {
+        req.on('data', (chunk) => { total += chunk.length; });
+        req.pipe(out);
+        out.on('finish', resolve);
+        out.on('error', reject);
+        req.on('error', reject);
+      });
+      appendLog('INFO', `Uploaded file (${total} bytes) -> ${destPath}`);
+      return sendJson(res, 200, { ok: true, path: destPath, sizeBytes: total });
+    }
+
+    if (req.method === 'GET' && p === '/api/files/download') {
+      const filePath = resolveUserPath(urlObj.searchParams.get('path') || '');
+      if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+        return sendJson(res, 404, { error: 'File not found' });
+      }
+      const stat = fs.statSync(filePath);
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': stat.size,
+        'Content-Disposition': `attachment; filename="${safeId(path.basename(filePath), 'file.bin')}"`,
+      });
+      fs.createReadStream(filePath).pipe(res);
+      return;
+    }
+
+    if (req.method === 'POST' && p === '/api/system/audio') {
+      const body = await readJsonBody(req);
+      const enable = Boolean(body.enable);
+      const pa = whichBinary('pulseaudio');
+      if (!pa) {
+        return sendJson(res, 400, { error: 'pulseaudio not installed. Run: pkg install pulseaudio' });
+      }
+      runCommandQuick(pa, ['--kill']);
+      if (enable) {
+        const args = [
+          '--start',
+          '--exit-idle-time=-1',
+          '--load=module-null-sink sink_name=auto_null sink_properties=device.description=MoonVM_Speaker',
+          '--load=module-native-protocol-tcp auth-ip-acl=127.0.0.1 auth-anonymous=1 port=4713',
+          '--load=module-simple-protocol-tcp rate=44100 format=s16le channels=2 source=auto_null.monitor record=true port=4714 listen=127.0.0.1',
+        ];
+        spawn(pa, args, { detached: true, stdio: 'ignore' }).unref();
+      }
+      return sendJson(res, 200, { ok: true, enabled: enable, qemuPort: 4713, pcmStreamPort: 4714 });
+    }
+
+    if (req.method === 'POST' && p === '/api/system/kill-all') {
+      appendLog('WARN', 'Kill All requested — stopping all VMs, audio, and server.');
+      for (const vm of state.vms) {
+        if (vm.pid && isPidAlive(vm.pid)) {
+          try { process.kill(vm.pid, 'SIGTERM'); } catch { /* ignore */ }
+        }
+        vm.status = 'STOPPED';
+        vm.pid = null;
+        vm.startedAt = null;
+      }
+      saveState();
+      const pa = whichBinary('pulseaudio');
+      if (pa) runCommandQuick(pa, ['--kill']);
+      sendJson(res, 200, { ok: true, message: 'Stopping all MoonVM processes & server.' });
+      setTimeout(() => process.exit(0), 250);
+      return;
     }
 
     return sendJson(res, 404, { error: `Unknown endpoint: ${req.method} ${p}` });

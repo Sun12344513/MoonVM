@@ -256,6 +256,7 @@ fun IsoLibraryScreen(viewModel: MoonVmViewModel) {
     val hosts = (hostsState as? UiState.Success)?.data ?: emptyList()
 
     var showAdd by remember { mutableStateOf(false) }
+    var showDownloadUrl by remember { mutableStateOf(false) }
     var draftName by remember { mutableStateOf("") }
     var draftPath by remember { mutableStateOf("~/MoonVM/ISO/") }
     var draftSize by remember { mutableStateOf(0L) }
@@ -280,12 +281,13 @@ fun IsoLibraryScreen(viewModel: MoonVmViewModel) {
     ) {
         item {
             SectionHeader(
-                title = "ISO Library",
-                subtitle = "Attach bootable OS installers to VMs (never auto-downloads)",
+                title = "ISO / Image Library",
+                subtitle = "Attach installers or download .iso / .img / .qcow2 files",
                 trailing = {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        OutlinedButton(onClick = { pickIsoMeta.launch(arrayOf("*/*")) }) { Text("Pick") }
-                        Button(onClick = { showAdd = true }, colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue)) { Text("Add") }
+                        OutlinedButton(onClick = { showDownloadUrl = true }, modifier = Modifier.height(48.dp)) { Text("URL") }
+                        OutlinedButton(onClick = { pickIsoMeta.launch(arrayOf("*/*")) }, modifier = Modifier.height(48.dp)) { Text("Pick") }
+                        Button(onClick = { showAdd = true }, colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue), modifier = Modifier.height(48.dp)) { Text("Add") }
                     }
                 }
             )
@@ -348,6 +350,48 @@ fun IsoLibraryScreen(viewModel: MoonVmViewModel) {
                 }) { Text("Save ISO") }
             },
             dismissButton = { TextButton(onClick = { showAdd = false }) { Text("Cancel") } }
+        )
+    }
+
+    if (showDownloadUrl) {
+        var dlUrl by remember { mutableStateOf("") }
+        var dlName by remember { mutableStateOf("") }
+        var saveToDisks by remember { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { showDownloadUrl = false },
+            title = { Text("Download .iso / .img / .qcow2") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = dlUrl,
+                        onValueChange = {
+                            dlUrl = it
+                            if (it.endsWith(".img", ignoreCase = true) || it.endsWith(".qcow2", ignoreCase = true)) saveToDisks = true
+                            else if (it.endsWith(".iso", ignoreCase = true)) saveToDisks = false
+                        },
+                        label = { Text("HTTPS URL") },
+                        placeholder = { Text("https://.../image.img") },
+                        singleLine = true
+                    )
+                    OutlinedTextField(
+                        value = dlName,
+                        onValueChange = { dlName = it },
+                        label = { Text("Filename (optional)") },
+                        singleLine = true
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(selected = !saveToDisks, onClick = { saveToDisks = false }, label = { Text("ISOs") })
+                        FilterChip(selected = saveToDisks, onClick = { saveToDisks = true }, label = { Text("VirtualDisks") })
+                    }
+                }
+            },
+            confirmButton = {
+                Button(enabled = dlUrl.trim().startsWith("https://"), onClick = {
+                    viewModel.downloadImageUrlToLocal(dlUrl, dlName, saveToDisks)
+                    showDownloadUrl = false
+                }) { Text("Download") }
+            },
+            dismissButton = { TextButton(onClick = { showDownloadUrl = false }) { Text("Cancel") } }
         )
     }
 }

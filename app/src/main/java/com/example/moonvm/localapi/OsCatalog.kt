@@ -23,7 +23,8 @@ data class OsCatalogEntry(
     val firmware: String = "UEFI",
     val requiresUserSuppliedIso: Boolean = false,
     val installNote: String,
-    val supportsUnattended: Boolean = false
+    val supportsUnattended: Boolean = false,
+    val imageFormat: String = "iso"
 )
 
 /**
@@ -180,6 +181,51 @@ object OsCatalog {
             firmware = "UEFI",
             requiresUserSuppliedIso = true,
             installNote = "Requires user-supplied official Microsoft ISO (import via SAF or URL). Slow under TCG on mobile."
+        ),
+        OsCatalogEntry(
+            id = "cirros-062-arm64-img",
+            name = "CirrOS 0.6.2 (IMG)",
+            family = OsFamily.LINUX,
+            version = "0.6.2",
+            architecture = "aarch64",
+            isoFilename = "cirros-0.6.2-aarch64-disk.img",
+            officialIsoUrl = "https://download.cirros-cloud.net/0.6.2/cirros-0.6.2-aarch64-disk.img",
+            minRamMb = 256,
+            recommendedRamMb = 512,
+            minDiskGb = 2,
+            firmware = "UEFI",
+            imageFormat = "img",
+            installNote = "Tiny ~16 MB pre-built ARM64 .img disk image for instant boot testing (saved to VirtualDisks)."
+        ),
+        OsCatalogEntry(
+            id = "ubuntu-2404-cloud-arm64-img",
+            name = "Ubuntu 24.04 Cloud (IMG)",
+            family = OsFamily.LINUX,
+            version = "24.04",
+            architecture = "aarch64",
+            isoFilename = "ubuntu-24.04-server-cloudimg-arm64.img",
+            officialIsoUrl = "https://cloud-images.ubuntu.com/releases/24.04/release/ubuntu-24.04-server-cloudimg-arm64.img",
+            minRamMb = 1024,
+            recommendedRamMb = 2048,
+            minDiskGb = 8,
+            firmware = "UEFI",
+            imageFormat = "img",
+            installNote = "Official Ubuntu 24.04 ARM64 cloud .img disk image (saved directly to VirtualDisks)."
+        ),
+        OsCatalogEntry(
+            id = "debian-12-cloud-arm64-qcow2",
+            name = "Debian 12 Cloud (QCOW2)",
+            family = OsFamily.LINUX,
+            version = "12",
+            architecture = "aarch64",
+            isoFilename = "debian-12-generic-arm64.qcow2",
+            officialIsoUrl = "https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-generic-arm64.qcow2",
+            minRamMb = 512,
+            recommendedRamMb = 1024,
+            minDiskGb = 8,
+            firmware = "UEFI",
+            imageFormat = "qcow2",
+            installNote = "Official Debian 12 ARM64 pre-installed .qcow2 cloud image (saved directly to VirtualDisks)."
         ),
         OsCatalogEntry(
             id = "windows-11-arm64",

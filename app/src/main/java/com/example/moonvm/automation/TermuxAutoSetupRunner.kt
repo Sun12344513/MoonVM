@@ -126,6 +126,7 @@ class TermuxAutoSetupRunner(
         val files = listOf(
             "moonvm/moonvm-server.mjs" to "~/MoonVM/server/moonvm-server.mjs",
             "moonvm/setup-termux-server.sh" to "~/MoonVM/scripts/setup-termux-server.sh",
+            "moonvm/setup-desktop-xfce.sh" to "~/MoonVM/scripts/setup-desktop-xfce.sh",
             "moonvm/start-termux.sh" to "~/MoonVM/scripts/start-termux.sh",
             "moonvm/stop-termux.sh" to "~/MoonVM/scripts/stop-termux.sh",
             "moonvm/status.sh" to "~/MoonVM/scripts/status.sh"
@@ -317,6 +318,61 @@ class TermuxAutoSetupRunner(
                 Result.failure(err)
             }
         )
+    }
+
+    /** Installs Full XFCE4 Desktop (Chromium, Terminal F4, Text Editor, Image Viewer, Task Manager, etc. — NO noVNC). */
+    suspend fun installFullXfceDesktop(cfg: SshConnectionConfig): Result<Unit> {
+        setRunning(true, "Installing Full XFCE4 Desktop (No noVNC)...")
+        log("$ bash ~/MoonVM/scripts/setup-desktop-xfce.sh")
+        val cmd = """
+            if [ -f "${'$'}HOME/MoonVM/scripts/setup-desktop-xfce.sh" ]; then
+              bash "${'$'}HOME/MoonVM/scripts/setup-desktop-xfce.sh"
+            else
+              echo "[ERROR] setup-desktop-xfce.sh not deployed yet. Run Step 2 (Create Scripts) first."
+              exit 1
+            fi
+        """.trimIndent()
+        val res = sshManager.execCommandStreaming(cfg, cmd) { log(it) }
+        res.onFailure { log("[FAILED] ${it.message}") }
+        setRunning(false, error = res.exceptionOrNull()?.message)
+        return res.map { }
+    }
+
+    /** Starts PulseAudio TCP output on Termux so QEMU VM audio streams live to Android AudioTrack (:4714). */
+    suspend fun startPulseAudioTcp(cfg: SshConnectionConfig): Result<Unit> {
+        setRunning(true, "Starting VM Audio (PulseAudio TCP)...")
+        log("$ Starting PulseAudio TCP (4713 QEMU / 4714 Android Speaker)")
+        val cmd = """
+            if ! command -v pulseaudio >/dev/null 2>&1; then
+              if command -v pkg >/dev/null 2>&1; then pkg install -y pulseaudio; fi
+            fi
+            pulseaudio --kill >/dev/null 2>&1 || true
+            pulseaudio --start --exit-idle-time=-1 \
+              --load="module-null-sink sink_name=auto_null sink_properties=device.description=MoonVM_Speaker" \
+              --load="module-native-protocol-tcp auth-ip-acl=127.0.0.1 auth-anonymous=1 port=4713" \
+              --load="module-simple-protocol-tcp rate=44100 format=s16le channels=2 source=auto_null.monitor record=true port=4714 listen=127.0.0.1"
+            echo "[OK] PulseAudio TCP ready on 127.0.0.1:4713 (QEMU) and :4714 (Android speakers)."
+        """.trimIndent()
+        val res = sshManager.execCommandStreaming(cfg, cmd) { log(it) }
+        res.onFailure { log("[FAILED] ${it.message}") }
+        setRunning(false, error = res.exceptionOrNull()?.message)
+        return res.map { }
+    }
+
+    /** Stops all MoonVM/QEMU/PulseAudio/Automation processes cleanly on Termux. */
+    suspend fun killAllRemote(cfg: SshConnectionConfig): Result<Unit> {
+        setRunning(true, "Stopping all VM & server processes...")
+        log("$ Kill All (QEMU + PulseAudio + Automation Server)")
+        val cmd = """
+            pkill -TERM -f qemu-system 2>/dev/null || true
+            pkill -TERM -f moonvm-server.mjs 2>/dev/null || true
+            pulseaudio --kill 2>/dev/null || true
+            rm -f "${'$'}HOME/MoonVM/logs/"*.pid 2>/dev/null || true
+            echo "[OK] Stopped MoonVM processes on host."
+        """.trimIndent()
+        val res = sshManager.execCommandStreaming(cfg, cmd) { log(it) }
+        setRunning(false, error = res.exceptionOrNull()?.message)
+        return res.map { }
     }
 
     /** Runs an arbitrary Termux shell command directly over SSH with live streaming output. */

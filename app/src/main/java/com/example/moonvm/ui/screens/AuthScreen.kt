@@ -25,12 +25,14 @@ import androidx.compose.material.icons.outlined.CloudSync
 import androidx.compose.material.icons.outlined.DesktopWindows
 import androidx.compose.material.icons.outlined.FolderShared
 import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.PersonAdd
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -54,6 +56,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
 import com.example.R
+import com.example.moonvm.auth.LocalAccountManager
 import com.example.moonvm.auth.attemptAutoSignIn
 import com.example.moonvm.auth.onGoogleSignInClicked
 import com.example.ui.theme.CyanContainer
@@ -78,6 +81,9 @@ fun AuthScreen(
 
     var isLoading by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    var showCreateAccount by remember { mutableStateOf(false) }
+    var accountNotice by remember { mutableStateOf<String?>(null) }
+    val localAccountManager = remember { LocalAccountManager(context.applicationContext) }
 
     LaunchedEffect(Unit) {
         attemptAutoSignIn(
@@ -264,6 +270,32 @@ fun AuthScreen(
                 }
             }
 
+            Spacer(Modifier.height(10.dp))
+
+            OutlinedButton(
+                onClick = { showCreateAccount = true },
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .widthIn(max = 480.dp)
+                    .fillMaxWidth()
+                    .height(50.dp)
+                    .testTag("auth_create_account_button")
+            ) {
+                Icon(Icons.Outlined.PersonAdd, contentDescription = null, tint = LuminousCyan, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.size(8.dp))
+                Text("Create Account (root / admin / user)", color = LuminousCyan)
+            }
+
+            if (accountNotice != null) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = accountNotice.orEmpty(),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = LuminousCyan,
+                    modifier = Modifier.widthIn(max = 480.dp)
+                )
+            }
+
             Spacer(Modifier.height(12.dp))
 
             Row(
@@ -279,6 +311,18 @@ fun AuthScreen(
             }
             Spacer(Modifier.height(20.dp))
         }
+    }
+
+    if (showCreateAccount) {
+        CreateAccountDialog(
+            onDismiss = { showCreateAccount = false },
+            onCreate = { username, email, password, role ->
+                localAccountManager.createAccount(username, email, password, role)
+            },
+            onSuccess = { acc ->
+                accountNotice = "Created ${acc.role.label} account '${acc.username}'. Sign in with Google to enter your workstation."
+            }
+        )
     }
 }
 

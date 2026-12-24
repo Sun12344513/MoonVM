@@ -187,8 +187,12 @@ abstract class BaseQemuAdapter : EnvironmentAdapter {
             }
         }
 
-        if (vm.audioEnabled && type != AdapterType.TERMUX) {
-            args += listOf("-audiodev", "none,id=snd0", "-device", "ich9-intel-hda")
+        if (vm.audioEnabled) {
+            args += listOf(
+                "-audiodev", "pa,id=snd0,server=tcp:127.0.0.1:4713",
+                "-device", "ich9-intel-hda",
+                "-device", "hda-duplex,audiodev=snd0"
+            )
         }
 
         if (vm.qmpPort in 1024..65535) {

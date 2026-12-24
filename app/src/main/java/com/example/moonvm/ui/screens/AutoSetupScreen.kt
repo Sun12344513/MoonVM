@@ -26,11 +26,13 @@ import androidx.compose.material.icons.outlined.CheckCircleOutline
 import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteSweep
+import androidx.compose.material.icons.outlined.DesktopWindows
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.RocketLaunch
 import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material.icons.outlined.Terminal
+import androidx.compose.material.icons.outlined.VolumeUp
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -373,6 +375,24 @@ fun AutoSetupScreen(
                     Icon(Icons.Outlined.CloudDownload, null, Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
                     Text("4. Get OS + Disk")
+                }
+                OutlinedButton(
+                    enabled = hasSshCreds && !autoState.running,
+                    onClick = { activeHost?.let { viewModel.runInstallFullXfceDesktop(it) } },
+                    modifier = Modifier.height(48.dp).testTag("install_full_xfce_button")
+                ) {
+                    Icon(Icons.Outlined.DesktopWindows, null, tint = LuminousCyan, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Full XFCE (No noVNC)", color = LuminousCyan)
+                }
+                OutlinedButton(
+                    enabled = !autoState.running,
+                    onClick = { viewModel.startRemoteVmAudio(activeHost) },
+                    modifier = Modifier.height(48.dp).testTag("start_vm_audio_button")
+                ) {
+                    Icon(Icons.Outlined.VolumeUp, null, tint = StatusRunning, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Start VM Audio", color = StatusRunning)
                 }
                 OutlinedButton(
                     enabled = hasSshCreds && !autoState.running,

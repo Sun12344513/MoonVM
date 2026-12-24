@@ -65,6 +65,34 @@ private data class PcKey(
     val isModifier: Boolean = false
 )
 
+private data class PcShortcut(
+    val label: String,
+    val modifiers: List<Int>,
+    val keySym: Int
+)
+
+private val FULL_PC_SHORTCUTS = listOf(
+    PcShortcut("Ctrl+Shift+Esc", listOf(X11KeySyms.CTRL_L, X11KeySyms.SHIFT_L), X11KeySyms.ESCAPE),
+    PcShortcut("Ctrl+Alt+Del", listOf(X11KeySyms.CTRL_L, X11KeySyms.ALT_L), X11KeySyms.DELETE),
+    PcShortcut("Ctrl+Alt+T", listOf(X11KeySyms.CTRL_L, X11KeySyms.ALT_L), 't'.code),
+    PcShortcut("F4 (Term)", emptyList(), X11KeySyms.fKey(4)),
+    PcShortcut("Alt+F4", listOf(X11KeySyms.ALT_L), X11KeySyms.fKey(4)),
+    PcShortcut("Alt+Tab", listOf(X11KeySyms.ALT_L), X11KeySyms.TAB),
+    PcShortcut("Win+R", listOf(X11KeySyms.SUPER_L), 'r'.code),
+    PcShortcut("Win+E", listOf(X11KeySyms.SUPER_L), 'e'.code),
+    PcShortcut("Win+D", listOf(X11KeySyms.SUPER_L), 'd'.code),
+    PcShortcut("Ctrl+C", listOf(X11KeySyms.CTRL_L), 'c'.code),
+    PcShortcut("Ctrl+V", listOf(X11KeySyms.CTRL_L), 'v'.code),
+    PcShortcut("Ctrl+X", listOf(X11KeySyms.CTRL_L), 'x'.code),
+    PcShortcut("Ctrl+Z", listOf(X11KeySyms.CTRL_L), 'z'.code),
+    PcShortcut("Ctrl+A", listOf(X11KeySyms.CTRL_L), 'a'.code),
+    PcShortcut("Ctrl+S", listOf(X11KeySyms.CTRL_L), 's'.code),
+    PcShortcut("Ctrl+Alt+F1", listOf(X11KeySyms.CTRL_L, X11KeySyms.ALT_L), X11KeySyms.fKey(1)),
+    PcShortcut("Ctrl+Alt+F2", listOf(X11KeySyms.CTRL_L, X11KeySyms.ALT_L), X11KeySyms.fKey(2)),
+    PcShortcut("Ctrl+Alt+F3", listOf(X11KeySyms.CTRL_L, X11KeySyms.ALT_L), X11KeySyms.fKey(3)),
+    PcShortcut("Ctrl+Alt+F4", listOf(X11KeySyms.CTRL_L, X11KeySyms.ALT_L), X11KeySyms.fKey(4))
+)
+
 /**
  * Full Virtual PC Keyboard overlay for MoonVM Remote Display.
  * - Real press-and-hold: sends RFB keyDown immediately on touch down and keyUp on release
@@ -285,6 +313,40 @@ fun VirtualPcKeyboard(
                         tint = TextSecondary,
                         modifier = Modifier.size(18.dp)
                     )
+                }
+            }
+
+            // Full Quick Shortcuts Strip (never reduced)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(vertical = 1.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                FULL_PC_SHORTCUTS.forEach { sc ->
+                    Surface(
+                        onClick = {
+                            sc.modifiers.forEach { currentOnKeyEvent(it, true) }
+                            currentOnKeyEvent(sc.keySym, true)
+                            currentOnKeyEvent(sc.keySym, false)
+                            sc.modifiers.asReversed().forEach { currentOnKeyEvent(it, false) }
+                        },
+                        shape = RoundedCornerShape(6.dp),
+                        color = SlateSurfaceElevated,
+                        border = BorderStroke(0.75.dp, LuminousCyan.copy(alpha = 0.45f)),
+                        modifier = Modifier.minimumInteractiveComponentSize()
+                    ) {
+                        Text(
+                            text = sc.label,
+                            fontSize = 10.sp,
+                            fontFamily = JetBrainsMonoFamily,
+                            color = LuminousCyan,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
                 }
             }
 

@@ -72,6 +72,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -115,7 +116,10 @@ import com.example.ui.theme.SlateSurface
 import com.example.ui.theme.StatusRunning
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextSecondary
+import com.google.firebase.Firebase
+import com.google.firebase.auth.auth
 import kotlinx.coroutines.launch
+import kotlin.system.exitProcess
 
 data class NavDest(
     val route: String,
@@ -163,11 +167,11 @@ fun MoonVmWorkstation(
 
     val selectedVmIdForDetails by viewModel.selectedVmIdForDetails.collectAsStateWithLifecycle()
 
-    var currentRoute by remember { mutableStateOf("dashboard") }
-    var desktopPrefillHost by remember { mutableStateOf<String?>(null) }
-    var desktopPrefillPort by remember { mutableStateOf<Int?>(null) }
-    var isDesktopFullscreen by remember { mutableStateOf(false) }
-    var showSearchBar by remember { mutableStateOf(false) }
+    var currentRoute by rememberSaveable { mutableStateOf("dashboard") }
+    var desktopPrefillHost by rememberSaveable { mutableStateOf<String?>(null) }
+    var desktopPrefillPort by rememberSaveable { mutableStateOf<Int?>(null) }
+    var isDesktopFullscreen by rememberSaveable { mutableStateOf(false) }
+    var showSearchBar by rememberSaveable { mutableStateOf(false) }
 
     val localServerStatus by viewModel.localServerStatus.collectAsStateWithLifecycle()
     val inFullscreenDesktop = isDesktopFullscreen && currentRoute == "desktop"
@@ -209,7 +213,7 @@ fun MoonVmWorkstation(
 
     val prefs = (prefsState as? UiState.Success)?.data
     val hosts = (hostsState as? UiState.Success)?.data ?: emptyList()
-    var useLegacyWizard by remember { mutableStateOf(false) }
+    var useLegacyWizard by rememberSaveable { mutableStateOf(false) }
     val needsWizard = showWizardOverride || (prefsState is UiState.Success && prefs?.setupCompleted != true && hosts.isEmpty())
 
     if (currentRoute != "dashboard" && !needsWizard && !inFullscreenDesktop) {
@@ -485,6 +489,31 @@ fun MoonVmWorkstation(
                                 userName = userName,
                                 onSignOut = {
                                     signOut(credentialManager, scope)
+                                },
+                                onDeleteFirebaseAccount = {
+                                    val u = Firebase.auth.currentUser
+                                    if (u != null) {
+                                        u.delete().addOnCompleteListener { task ->
+                                            if (task.isSuccessful) {
+                                                viewModel.notify("Account deleted")
+                                                signOut(credentialManager, scope)
+                                            } else {
+                                                viewModel.notify(
+                                                    task.exception?.message
+                                                        ?: "Re-sign in required to delete account"
+                                                )
+                                            }
+                                        }
+                                    } else {
+                                        signOut(credentialManager, scope)
+                                    }
+                                },
+                                onKillAllExit = {
+                                    val activeHost = hosts.firstOrNull()
+                                    viewModel.killAllAndPrepareExit(activeHost) {
+                                        context.findActivity()?.finishAffinity()
+                                        exitProcess(0)
+                                    }
                                 }
                             )
                         }

@@ -1,5 +1,9 @@
 package com.example.moonvm.ui.screens
 
+import android.Manifest
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -21,9 +25,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Logout
 import androidx.compose.material.icons.outlined.BugReport
 import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.DeleteForever
 import androidx.compose.material.icons.outlined.DeleteSweep
+import androidx.compose.material.icons.outlined.PersonAdd
+import androidx.compose.material.icons.outlined.PowerSettingsNew
 import androidx.compose.material.icons.outlined.RocketLaunch
 import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.outlined.VolumeUp
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
@@ -34,7 +43,9 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -45,9 +56,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.moonvm.auth.LocalAccount
 import com.example.moonvm.data.ScriptBundleGenerator
 import com.example.moonvm.model.LogCategory
 import com.example.moonvm.model.LogLevel
@@ -64,6 +77,7 @@ import com.example.ui.theme.GlassBorder
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.LuminousCyan
 import com.example.ui.theme.StatusError
+import com.example.ui.theme.StatusRunning
 import com.example.ui.theme.StatusWarning
 import com.example.ui.theme.TerminalBackground
 import com.example.ui.theme.TextMuted
@@ -183,12 +197,20 @@ fun SettingsScreen(
     viewModel: MoonVmViewModel,
     userEmail: String,
     userName: String,
-    onSignOut: () -> Unit
+    onSignOut: () -> Unit,
+    onDeleteFirebaseAccount: () -> Unit = {},
+    onKillAllExit: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val prefsState by viewModel.prefsState.collectAsStateWithLifecycle()
     val localServerStatus by viewModel.localServerStatus.collectAsStateWithLifecycle()
+    val hostsState by viewModel.hostsState.collectAsStateWithLifecycle()
+    val localAccounts by viewModel.localAccounts.collectAsStateWithLifecycle()
+    val activeLocalAccountId by viewModel.activeLocalAccountId.collectAsStateWithLifecycle()
+    val backgroundEnabled by viewModel.backgroundEnabled.collectAsStateWithLifecycle()
+    val audioState by viewModel.audioState.collectAsStateWithLifecycle()
     val currentPrefs = (prefsState as? UiState.Success)?.data ?: WorkspacePrefs()
+    val hosts = (hostsState as? UiState.Success)?.data ?: emptyList()
 
     var scaling by remember(currentPrefs.defaultScaling) { mutableStateOf(currentPrefs.scalingEnum()) }
     var fontSize by remember(currentPrefs.terminalFontSp) { mutableStateOf(currentPrefs.terminalFontSp.toFloat()) }
@@ -197,6 +219,17 @@ fun SettingsScreen(
     var localApiUrl by remember { mutableStateOf(viewModel.localApi.baseUrl) }
     var localApiToken by remember { mutableStateOf(viewModel.localApi.apiToken) }
     var scriptIdx by remember { mutableIntStateOf(0) }
+
+    var showCreateAccountDialog by remember { mutableStateOf(false) }
+    var showDeleteAccountDialog by remember { mutableStateOf(false) }
+    var pendingDeleteLocal by remember { mutableStateOf<LocalAccount?>(null) }
+    var showKillAllDialog by remember { mutableStateOf(false) }
+
+    val notifPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) {
+        viewModel.setBackgroundRunning(true)
+    }
 
     Column(
         modifier = Modifier
@@ -216,17 +249,159 @@ fun SettingsScreen(
             Text(userName.ifBlank { "MoonVM Operator" }, style = MaterialTheme.typography.bodyMedium)
             Text(userEmail, style = MaterialTheme.typography.labelSmall, color = LuminousCyan)
             Spacer(Modifier.height(10.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = { viewModel.setShowWizard(true) }) {
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(onClick = { viewModel.setShowWizard(true) }, modifier = Modifier.height(48.dp)) {
                     Icon(Icons.Outlined.RocketLaunch, null, Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
                     Text("Run Setup Wizard")
                 }
-                OutlinedButton(onClick = onSignOut) {
-                    Icon(Icons.AutoMirrored.Outlined.Logout, null, Modifier.size(16.dp), tint = StatusError)
+                OutlinedButton(onClick = onSignOut, modifier = Modifier.height(48.dp)) {
+                    Icon(Icons.AutoMirrored.Outlined.Logout, null, Modifier.size(16.dp), tint = StatusWarning)
                     Spacer(Modifier.width(6.dp))
-                    Text("Sign Out", color = StatusError)
+                    Text("Sign Out", color = StatusWarning)
                 }
+                OutlinedButton(
+                    onClick = { showDeleteAccountDialog = true },
+                    modifier = Modifier.height(48.dp).testTag("settings_delete_account_button")
+                ) {
+                    Icon(Icons.Outlined.DeleteForever, null, Modifier.size(16.dp), tint = StatusError)
+                    Spacer(Modifier.width(6.dp))
+                    Text("Delete Account", color = StatusError)
+                }
+            }
+        }
+
+        // Local Accounts & Roles (root / administrator / user)
+        GlassCard(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Accounts & Roles", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "Create verified root, administrator, or user accounts with anti-bot checks.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                }
+                Button(
+                    onClick = { showCreateAccountDialog = true },
+                    colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue),
+                    modifier = Modifier.height(48.dp).testTag("settings_create_account_button")
+                ) {
+                    Icon(Icons.Outlined.PersonAdd, null, Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Create")
+                }
+            }
+            if (localAccounts.isNotEmpty()) {
+                Spacer(Modifier.height(8.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    localAccounts.forEach { acc ->
+                        LocalAccountRow(
+                            account = acc,
+                            isActive = acc.id == activeLocalAccountId,
+                            onSelect = { viewModel.selectLocalAccount(acc.id) },
+                            onDelete = { pendingDeleteLocal = acc }
+                        )
+                    }
+                }
+            }
+        }
+
+        // Background Running & VM Audio
+        GlassCard(modifier = Modifier.fillMaxWidth()) {
+            Text("Background Running & VM Audio", style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Background Running", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        if (backgroundEnabled) "ON — Foreground keep-alive service active"
+                        else "OFF — App may pause when minimized",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (backgroundEnabled) StatusRunning else TextMuted
+                    )
+                }
+                Switch(
+                    checked = backgroundEnabled,
+                    onCheckedChange = { wantOn ->
+                        if (wantOn && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        } else {
+                            viewModel.setBackgroundRunning(wantOn)
+                        }
+                    },
+                    modifier = Modifier.testTag("settings_background_switch")
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("VM Audio (${audioState.statusText})", style = MaterialTheme.typography.titleSmall)
+                    Text("Termux PulseAudio TCP :${audioState.port}", style = MaterialTheme.typography.labelSmall, color = TextMuted)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            if (audioState.connected) viewModel.toggleVmAudio(false)
+                            else viewModel.startRemoteVmAudio(hosts.firstOrNull())
+                        },
+                        modifier = Modifier.height(48.dp)
+                    ) {
+                        Icon(Icons.Outlined.VolumeUp, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(if (audioState.connected) "Off" else "Start")
+                    }
+                    OutlinedButton(
+                        onClick = { viewModel.audioPlayer.setMuted(!audioState.muted) },
+                        modifier = Modifier.height(48.dp)
+                    ) { Text(if (audioState.muted) "Unmute" else "Mute") }
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            Text("Audio Volume: ${(audioState.volume * 100).toInt()}%", style = MaterialTheme.typography.labelSmall, color = LuminousCyan)
+            Slider(
+                value = audioState.volume,
+                onValueChange = { viewModel.audioPlayer.setVolume(it) },
+                valueRange = 0f..1f
+            )
+        }
+
+        // Kill All & Exit App (+ Termux)
+        GlassCard(
+            modifier = Modifier.fillMaxWidth(),
+            borderColor = StatusError.copy(alpha = 0.55f)
+        ) {
+            Text("Kill All & Exit (+ Termux)", style = MaterialTheme.typography.titleMedium, color = StatusError)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "Stops all running VMs, PulseAudio, Termux Automation Server, background service, disconnects VNC/SSH/Audio, and closes MoonVM immediately.",
+                style = MaterialTheme.typography.bodySmall,
+                color = TextSecondary
+            )
+            Spacer(Modifier.height(10.dp))
+            Button(
+                onClick = { showKillAllDialog = true },
+                colors = ButtonDefaults.buttonColors(containerColor = StatusError),
+                modifier = Modifier.fillMaxWidth().height(50.dp).testTag("settings_kill_all_button")
+            ) {
+                Icon(Icons.Outlined.PowerSettingsNew, null, Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Kill All & Exit App (+ Termux)")
             }
         }
 
@@ -329,5 +504,72 @@ fun SettingsScreen(
             }
         }
         Spacer(Modifier.height(20.dp))
+    }
+
+    if (showCreateAccountDialog) {
+        CreateAccountDialog(
+            onDismiss = { showCreateAccountDialog = false },
+            onCreate = { u, e, p, r -> viewModel.createLocalAccount(u, e, p, r) }
+        )
+    }
+
+    pendingDeleteLocal?.let { acc ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteLocal = null },
+            title = { Text("Delete Account '${acc.username}'?") },
+            text = { Text("Removes this ${acc.role.label} account from MoonVM local storage.") },
+            confirmButton = {
+                Button(
+                    onClick = { viewModel.deleteLocalAccount(acc.id); pendingDeleteLocal = null },
+                    colors = ButtonDefaults.buttonColors(containerColor = StatusError),
+                    modifier = Modifier.height(48.dp)
+                ) { Text("Delete") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteLocal = null }, modifier = Modifier.height(48.dp)) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (showDeleteAccountDialog) {
+        AlertDialog(
+            onDismissRequest = { showDeleteAccountDialog = false },
+            title = { Text("Delete Signed-In Account?") },
+            text = { Text("Permanently deletes '$userEmail' from Firebase Auth and signs you out. This action cannot be undone.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showDeleteAccountDialog = false
+                        onDeleteFirebaseAccount()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = StatusError),
+                    modifier = Modifier.height(48.dp)
+                ) { Text("Delete Permanently") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteAccountDialog = false }, modifier = Modifier.height(48.dp)) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (showKillAllDialog) {
+        AlertDialog(
+            onDismissRequest = { showKillAllDialog = false },
+            title = { Text("Kill All & Exit MoonVM?") },
+            text = { Text("All running VMs, Termux server/QEMU/PulseAudio processes, audio stream, and background service will be terminated and MoonVM will close.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showKillAllDialog = false
+                        onKillAllExit()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = StatusError),
+                    modifier = Modifier.height(48.dp)
+                ) { Text("Kill All & Exit") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showKillAllDialog = false }, modifier = Modifier.height(48.dp)) { Text("Cancel") }
+            }
+        )
     }
 }

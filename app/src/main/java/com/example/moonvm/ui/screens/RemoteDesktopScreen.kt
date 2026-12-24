@@ -34,9 +34,13 @@ import androidx.compose.material.icons.outlined.Fullscreen
 import androidx.compose.material.icons.outlined.FullscreenExit
 import androidx.compose.material.icons.outlined.Keyboard
 import androidx.compose.material.icons.outlined.KeyboardAlt
+import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.LockOpen
 import androidx.compose.material.icons.outlined.Mouse
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material.icons.outlined.VolumeOff
+import androidx.compose.material.icons.outlined.VolumeUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -47,6 +51,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -113,6 +118,52 @@ import com.example.ui.theme.TextSecondary
 
 private const val LOCAL_KB_SENTINEL = " "
 
+private enum class VncAspectPreset(val label: String, val ratio: Float? = null) {
+    FIT("Fit"),
+    ORIGINAL("Original"),
+    STRETCH("Stretch"),
+    R_1_1("1:1", 1f / 1f),
+    R_2_1("2:1", 2f / 1f),
+    R_16_9("16:9", 16f / 9f),
+    R_16_10("16:10", 16f / 10f),
+    R_4_3("4:3", 4f / 3f),
+    CUSTOM("Custom")
+}
+
+private fun computeVncDrawSize(
+    cW: Float,
+    cH: Float,
+    guestW: Int,
+    guestH: Int,
+    preset: VncAspectPreset,
+    customW: Float,
+    customH: Float,
+    zoom: Float
+): Pair<Float, Float> {
+    val gW = guestW.coerceAtLeast(1).toFloat()
+    val gH = guestH.coerceAtLeast(1).toFloat()
+    return when (preset) {
+        VncAspectPreset.STRETCH -> (cW * zoom) to (cH * zoom)
+        VncAspectPreset.ORIGINAL -> (gW * zoom) to (gH * zoom)
+        VncAspectPreset.FIT -> {
+            val scale = minOf(cW / gW, cH / gH) * zoom
+            (gW * scale) to (gH * scale)
+        }
+        VncAspectPreset.CUSTOM -> {
+            val ratio = (customW.coerceAtLeast(0.1f) / customH.coerceAtLeast(0.1f)).coerceIn(0.2f, 6f)
+            val baseW = minOf(cW, cH * ratio)
+            val baseH = baseW / ratio
+            (baseW * zoom) to (baseH * zoom)
+        }
+        else -> {
+            val ratio = preset.ratio ?: (gW / gH)
+            val baseW = minOf(cW, cH * ratio)
+            val baseH = baseW / ratio
+            (baseW * zoom) to (baseH * zoom)
+        }
+    }
+}
+
 @Composable
 fun RemoteDesktopScreen(
     viewModel: MoonVmViewModel,
@@ -132,6 +183,8 @@ fun RemoteDesktopScreen(
     val vncClipboard by viewModel.vncClipboard.collectAsStateWithLifecycle()
     val hostsState by viewModel.hostsState.collectAsStateWithLifecycle()
     val vmsState by viewModel.vmsState.collectAsStateWithLifecycle()
+    val audioState by viewModel.audioState.collectAsStateWithLifecycle()
+    var showAudioDialog by remember { mutableStateOf(false) }
 
     val hosts = (hostsState as? UiState.Success)?.data ?: emptyList()
     val vms = (vmsState as? UiState.Success)?.data ?: emptyList()
@@ -140,7 +193,12 @@ fun RemoteDesktopScreen(
     var portInput by remember(prefillPort) { mutableStateOf((prefillPort ?: vms.firstOrNull()?.vncPort?.toInt() ?: 5900).toString()) }
     var passwordInput by remember { mutableStateOf("") }
 
-    var scaling by remember { mutableStateOf(VncScaling.FIT) }
+    var aspectPreset by remember { mutableStateOf(VncAspectPreset.FIT) }
+    var customRatioWText by remember { mutableStateOf("16") }
+    var customRatioHText by remember { mutableStateOf("9") }
+    var lockView by remember { mutableStateOf(true) }
+    var showSizeDialog by remember { mutableStateOf(false) }
+
     var rightClickMode by remember { mutableStateOf(false) }
     var ctrlSticky by remember { mutableStateOf(false) }
     var altSticky by remember { mutableStateOf(false) }
@@ -157,6 +215,14 @@ fun RemoteDesktopScreen(
 
     var zoom by remember { mutableFloatStateOf(1f) }
     var panOffset by remember { mutableStateOf(Offset.Zero) }
+
+    val customRatioW = (customRatioWText.toFloatOrNull() ?: 16f).coerceIn(1f, 4096f)
+    val customRatioH = (customRatioHText.toFloatOrNull() ?: 9f).coerceIn(1f, 4096f)
+    val sizeBadgeLabel = if (aspectPreset == VncAspectPreset.CUSTOM) {
+        "${customRatioWText.ifBlank { "16" }}:${customRatioHText.ifBlank { "9" }}"
+    } else {
+        aspectPreset.label
+    }
 
     val isConnected = vncState is VncConnectionState.Connected
 
@@ -186,24 +252,11 @@ fun RemoteDesktopScreen(
         }
     }
 
-    fun cycleZoom() {
-        zoom = when {
-            zoom < 1.35f -> 1.5f
-            zoom < 1.85f -> 2f
-            zoom < 2.8f -> 3f
-            else -> 1f
-        }
-        if (zoom == 1f) panOffset = Offset.Zero
-    }
-
-    fun cycleScaling() {
-        scaling = when (scaling) {
-            VncScaling.FIT -> VncScaling.ORIGINAL
-            VncScaling.ORIGINAL -> VncScaling.STRETCH
-            VncScaling.STRETCH -> VncScaling.FIT
-        }
+    fun resetView() {
+        aspectPreset = VncAspectPreset.FIT
         zoom = 1f
         panOffset = Offset.Zero
+        lockView = true
     }
 
     fun setLocalKb(enabled: Boolean) {
@@ -257,8 +310,8 @@ fun RemoteDesktopScreen(
     }
 
     val zoomLabel = remember(zoom) {
-        val rounded = (zoom * 10).toInt() / 10f
-        if (rounded == rounded.toInt().toFloat()) "${rounded.toInt()}x" else "${rounded}x"
+        val rounded = (zoom * 100).toInt() / 100f
+        if (rounded == rounded.toInt().toFloat()) "${rounded.toInt()}x" else "${(zoom * 10).toInt() / 10f}x"
     }
 
     val rootModifier = Modifier
@@ -349,12 +402,32 @@ fun RemoteDesktopScreen(
                             }
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 OverlayMiniPill(
-                                    label = zoomLabel,
-                                    active = zoom > 1.05f,
-                                    onClick = { cycleZoom() },
-                                    modifier = Modifier.testTag("vnc_zoom_pill")
+                                    label = "$sizeBadgeLabel $zoomLabel",
+                                    active = aspectPreset != VncAspectPreset.FIT || zoom != 1f,
+                                    onClick = { showSizeDialog = true },
+                                    modifier = Modifier.testTag("vnc_size_pill")
                                 )
                                 Spacer(Modifier.width(2.dp))
+                                IconButton(
+                                    onClick = { lockView = !lockView },
+                                    modifier = Modifier.testTag("vnc_lock_toggle")
+                                ) {
+                                    Icon(
+                                        if (lockView) Icons.Outlined.Lock else Icons.Outlined.LockOpen,
+                                        if (lockView) "Screen locked (tap to unlock pan/zoom)" else "Screen unlocked (tap to lock)",
+                                        tint = if (lockView) LuminousCyan else StatusWarning
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { showAudioDialog = true },
+                                    modifier = Modifier.testTag("vnc_audio_button")
+                                ) {
+                                    Icon(
+                                        if (audioState.connected && !audioState.muted) Icons.Outlined.VolumeUp else Icons.Outlined.VolumeOff,
+                                        "VM Audio",
+                                        tint = if (audioState.connected && !audioState.muted) StatusRunning else TextSecondary
+                                    )
+                                }
                                 IconButton(
                                     onClick = { onFullscreenChange(true) },
                                     modifier = Modifier.testTag("vnc_fullscreen_enter")
@@ -417,29 +490,26 @@ fun RemoteDesktopScreen(
                     modifier = Modifier
                         .fillMaxSize()
                         .testTag("vnc_framebuffer_canvas")
-                        .pointerInput(conn.width, conn.height, scaling, zoom, panOffset) {
-                            detectTransformGestures { _, pan, zoomChange, _ ->
-                                val nextZoom = (zoom * zoomChange).coerceIn(0.6f, 6f)
-                                zoom = nextZoom
-                                panOffset = if (nextZoom <= 1.02f && scaling == VncScaling.FIT) {
-                                    Offset.Zero
-                                } else {
-                                    panOffset + pan
+                        .then(
+                            if (!lockView) {
+                                Modifier.pointerInput(conn.width, conn.height, aspectPreset, customRatioW, customRatioH, zoom, panOffset) {
+                                    detectTransformGestures { _, pan, zoomChange, _ ->
+                                        val nextZoom = (zoom * zoomChange).coerceIn(0.5f, 4f)
+                                        zoom = nextZoom
+                                        panOffset += pan
+                                    }
                                 }
+                            } else {
+                                Modifier
                             }
-                        }
-                        .pointerInput(conn.width, conn.height, rightClickMode, scaling, zoom, panOffset) {
+                        )
+                        .pointerInput(conn.width, conn.height, rightClickMode, aspectPreset, customRatioW, customRatioH, zoom, panOffset) {
                             fun mapTapToGuestCoords(tapOffset: Offset): Pair<Int, Int> {
                                 val cW = size.width.toFloat()
                                 val cH = size.height.toFloat()
-                                val (drawW, drawH) = when (scaling) {
-                                    VncScaling.STRETCH -> cW * zoom to cH * zoom
-                                    VncScaling.ORIGINAL -> conn.width * zoom to conn.height * zoom
-                                    VncScaling.FIT -> {
-                                        val ratio = minOf(cW / conn.width, cH / conn.height) * zoom
-                                        conn.width * ratio to conn.height * ratio
-                                    }
-                                }
+                                val (drawW, drawH) = computeVncDrawSize(
+                                    cW, cH, conn.width, conn.height, aspectPreset, customRatioW, customRatioH, zoom
+                                )
                                 val safeW = drawW.coerceAtLeast(1f)
                                 val safeH = drawH.coerceAtLeast(1f)
                                 val left = (cW - safeW) / 2f + panOffset.x
@@ -456,14 +526,13 @@ fun RemoteDesktopScreen(
                                     viewModel.rfbClient.sendPointerEvent(scope, gx, gy, 0)
                                     if (rightClickMode) rightClickMode = false
                                 },
-                                onDoubleTap = {
-                                    if (zoom > 1.2f) {
-                                        zoom = 1f
-                                        panOffset = Offset.Zero
-                                    } else {
-                                        zoom = 2f
-                                        panOffset = Offset.Zero
-                                    }
+                                onDoubleTap = { tapOffset ->
+                                    // Send real double-click to guest OS instead of zooming in
+                                    val (gx, gy) = mapTapToGuestCoords(tapOffset)
+                                    viewModel.rfbClient.sendPointerEvent(scope, gx, gy, 1)
+                                    viewModel.rfbClient.sendPointerEvent(scope, gx, gy, 0)
+                                    viewModel.rfbClient.sendPointerEvent(scope, gx, gy, 1)
+                                    viewModel.rfbClient.sendPointerEvent(scope, gx, gy, 0)
                                 },
                                 onLongPress = { tapOffset ->
                                     val (gx, gy) = mapTapToGuestCoords(tapOffset)
@@ -478,22 +547,19 @@ fun RemoteDesktopScreen(
                     if (bmp != null && !bmp.isRecycled) {
                         val cW = size.width
                         val cH = size.height
-                        val (drawW, drawH) = when (scaling) {
-                            VncScaling.STRETCH -> cW * zoom to cH * zoom
-                            VncScaling.ORIGINAL -> bmp.width * zoom to bmp.height * zoom
-                            VncScaling.FIT -> {
-                                val ratio = minOf(cW / bmp.width, cH / bmp.height) * zoom
-                                bmp.width * ratio to bmp.height * ratio
-                            }
-                        }
+                        val (drawW, drawH) = computeVncDrawSize(
+                            cW, cH, bmp.width, bmp.height, aspectPreset, customRatioW, customRatioH, zoom
+                        )
                         val left = ((cW - drawW) / 2f + panOffset.x).toInt()
                         val top = ((cH - drawH) / 2f + panOffset.y).toInt()
                         synchronized(bmp) {
-                            drawImage(
-                                image = bmp.asImageBitmap(),
-                                dstOffset = IntOffset(left, top),
-                                dstSize = IntSize(drawW.toInt().coerceAtLeast(1), drawH.toInt().coerceAtLeast(1))
-                            )
+                            if (!bmp.isRecycled) {
+                                drawImage(
+                                    image = bmp.asImageBitmap(),
+                                    dstOffset = IntOffset(left, top),
+                                    dstSize = IntSize(drawW.toInt().coerceAtLeast(1), drawH.toInt().coerceAtLeast(1))
+                                )
+                            }
                         }
                     }
                 }
@@ -519,14 +585,16 @@ fun RemoteDesktopScreen(
                                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
                                     OverlayMiniPill(
-                                        label = zoomLabel,
-                                        active = zoom > 1.05f,
-                                        onClick = { cycleZoom() }
+                                        label = "Size: $sizeBadgeLabel",
+                                        active = aspectPreset != VncAspectPreset.FIT || zoom != 1f,
+                                        onClick = { showSizeDialog = true },
+                                        modifier = Modifier.testTag("vnc_fs_size")
                                     )
                                     OverlayMiniPill(
-                                        label = scaling.label,
-                                        active = scaling != VncScaling.FIT,
-                                        onClick = { cycleScaling() }
+                                        label = if (lockView) "Locked" else "Free",
+                                        active = lockView,
+                                        onClick = { lockView = !lockView },
+                                        modifier = Modifier.testTag("vnc_fs_lock")
                                     )
                                     OverlayMiniPill(
                                         label = "Local KB",
@@ -539,6 +607,12 @@ fun RemoteDesktopScreen(
                                         active = showPcKeyboard,
                                         onClick = { setPcKb(!showPcKeyboard) },
                                         modifier = Modifier.testTag("vnc_fs_pc_kb")
+                                    )
+                                    OverlayMiniPill(
+                                        label = if (audioState.connected && !audioState.muted) "Audio ON" else "Audio",
+                                        active = audioState.connected && !audioState.muted,
+                                        onClick = { showAudioDialog = true },
+                                        modifier = Modifier.testTag("vnc_fs_audio")
                                     )
                                     OverlayMiniPill(
                                         label = if (showFullscreenToolbar) "Hide Bar" else "Bar",
@@ -714,6 +788,31 @@ fun RemoteDesktopScreen(
                     OutlinedButton(onClick = { sendKeySymWithSticky(X11KeySyms.BACKSPACE) }, modifier = Modifier.height(48.dp)) { Text("Bksp") }
                     OutlinedButton(
                         onClick = {
+                            viewModel.rfbClient.sendKeyCombo(scope, listOf(X11KeySyms.CTRL_L, X11KeySyms.SHIFT_L), X11KeySyms.ESCAPE)
+                        },
+                        modifier = Modifier.height(48.dp)
+                    ) { Text("Ctrl+Shift+Esc", color = LuminousCyan) }
+                    OutlinedButton(
+                        onClick = {
+                            viewModel.rfbClient.sendKeyCombo(scope, listOf(X11KeySyms.CTRL_L, X11KeySyms.ALT_L), 't'.code)
+                        },
+                        modifier = Modifier.height(48.dp)
+                    ) { Text("Ctrl+Alt+T") }
+                    OutlinedButton(onClick = { sendKeySymWithSticky(X11KeySyms.fKey(4)) }, modifier = Modifier.height(48.dp)) { Text("F4") }
+                    OutlinedButton(
+                        onClick = {
+                            viewModel.rfbClient.sendKeyCombo(scope, listOf(X11KeySyms.ALT_L), X11KeySyms.fKey(4))
+                        },
+                        modifier = Modifier.height(48.dp)
+                    ) { Text("Alt+F4") }
+                    OutlinedButton(
+                        onClick = {
+                            viewModel.rfbClient.sendKeyCombo(scope, listOf(X11KeySyms.ALT_L), X11KeySyms.TAB)
+                        },
+                        modifier = Modifier.height(48.dp)
+                    ) { Text("Alt+Tab") }
+                    OutlinedButton(
+                        onClick = {
                             viewModel.rfbClient.sendKeyCombo(scope, listOf(X11KeySyms.CTRL_L, X11KeySyms.ALT_L), X11KeySyms.DELETE)
                         },
                         modifier = Modifier.height(48.dp)
@@ -721,15 +820,116 @@ fun RemoteDesktopScreen(
                     IconButton(onClick = { showClipboardDialog = true }) {
                         Icon(Icons.Outlined.ContentPaste, contentDescription = "Clipboard sync", tint = LuminousCyan)
                     }
-                    IconButton(onClick = { cycleScaling() }) {
-                        Icon(Icons.Outlined.AspectRatio, contentDescription = "Cycle scaling (${scaling.label})", tint = LuminousCyan)
+                    IconButton(onClick = { showSizeDialog = true }) {
+                        Icon(Icons.Outlined.AspectRatio, contentDescription = "Display size ($sizeBadgeLabel)", tint = LuminousCyan)
                     }
-                    IconButton(onClick = { zoom = 1f; panOffset = Offset.Zero }) {
-                        Icon(Icons.Outlined.Refresh, contentDescription = "Reset zoom", tint = TextSecondary)
+                    IconButton(onClick = { lockView = !lockView }) {
+                        Icon(
+                            if (lockView) Icons.Outlined.Lock else Icons.Outlined.LockOpen,
+                            contentDescription = if (lockView) "Unlock screen pan/zoom" else "Lock screen",
+                            tint = if (lockView) LuminousCyan else StatusWarning
+                        )
+                    }
+                    IconButton(onClick = { resetView() }) {
+                        Icon(Icons.Outlined.Refresh, contentDescription = "Reset view", tint = TextSecondary)
                     }
                 }
             }
         }
+    }
+
+    if (showSizeDialog) {
+        AlertDialog(
+            onDismissRequest = { showSizeDialog = false },
+            title = { Text("Display Size & Lock") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Aspect Ratio / Scaling", style = MaterialTheme.typography.labelMedium, color = LuminousCyan)
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        listOf(
+                            listOf(VncAspectPreset.FIT, VncAspectPreset.ORIGINAL, VncAspectPreset.STRETCH),
+                            listOf(VncAspectPreset.R_1_1, VncAspectPreset.R_2_1, VncAspectPreset.R_16_9),
+                            listOf(VncAspectPreset.R_16_10, VncAspectPreset.R_4_3, VncAspectPreset.CUSTOM)
+                        ).forEach { row ->
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                row.forEach { preset ->
+                                    FilterChip(
+                                        selected = aspectPreset == preset,
+                                        onClick = {
+                                            aspectPreset = preset
+                                            panOffset = Offset.Zero
+                                        },
+                                        label = { Text(preset.label) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    if (aspectPreset == VncAspectPreset.CUSTOM) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = customRatioWText,
+                                onValueChange = { customRatioWText = it.filter(Char::isDigit).take(4) },
+                                label = { Text("Width") },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                singleLine = true,
+                                modifier = Modifier.weight(1f).testTag("vnc_custom_ratio_w")
+                            )
+                            OutlinedTextField(
+                                value = customRatioHText,
+                                onValueChange = { customRatioHText = it.filter(Char::isDigit).take(4) },
+                                label = { Text("Height") },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                singleLine = true,
+                                modifier = Modifier.weight(1f).testTag("vnc_custom_ratio_h")
+                            )
+                        }
+                    }
+                    Text("Scale: $zoomLabel", style = MaterialTheme.typography.labelMedium, color = LuminousCyan)
+                    Slider(
+                        value = zoom,
+                        onValueChange = { zoom = it },
+                        valueRange = 0.5f..4f,
+                        steps = 13
+                    )
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf(0.75f, 1f, 1.25f, 1.5f, 2f).forEach { s ->
+                            val lbl = if (s == s.toInt().toFloat()) "${s.toInt()}x" else "${s}x"
+                            FilterChip(
+                                selected = kotlin.math.abs(zoom - s) < 0.05f,
+                                onClick = {
+                                    zoom = s
+                                    if (s == 1f) panOffset = Offset.Zero
+                                },
+                                label = { Text(lbl) }
+                            )
+                        }
+                    }
+                    FilterChip(
+                        selected = lockView,
+                        onClick = { lockView = !lockView },
+                        label = { Text(if (lockView) "Screen Locked (Fixed)" else "Screen Unlocked (Drag/Pinch)") },
+                        leadingIcon = {
+                            Icon(
+                                if (lockView) Icons.Outlined.Lock else Icons.Outlined.LockOpen,
+                                null,
+                                Modifier.size(16.dp)
+                            )
+                        },
+                        modifier = Modifier.testTag("vnc_dialog_lock_chip")
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = { showSizeDialog = false }) { Text("Done") }
+            },
+            dismissButton = {
+                TextButton(onClick = { resetView() }) { Text("Reset") }
+            }
+        )
     }
 
     if (showClipboardDialog) {
@@ -761,6 +961,52 @@ fun RemoteDesktopScreen(
                 }) { Text("Send") }
             },
             dismissButton = { TextButton(onClick = { showClipboardDialog = false }) { Text("Close") } }
+        )
+    }
+
+    if (showAudioDialog) {
+        AlertDialog(
+            onDismissRequest = { showAudioDialog = false },
+            title = { Text("VM Audio Stream") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "Status: ${audioState.statusText} (${audioState.host}:${audioState.port})",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (audioState.connected) StatusRunning else TextSecondary
+                    )
+                    Text(
+                        "Streams live guest VM audio from Termux PulseAudio (module-simple-protocol-tcp :4714) directly to Android speakers.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextMuted
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = {
+                                if (audioState.connected) viewModel.toggleVmAudio(false)
+                                else viewModel.startRemoteVmAudio(hosts.firstOrNull())
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (audioState.connected) StatusWarning else StatusRunning
+                            ),
+                            modifier = Modifier.height(48.dp)
+                        ) { Text(if (audioState.connected) "Disconnect" else "Start & Connect") }
+                        OutlinedButton(
+                            onClick = { viewModel.audioPlayer.setMuted(!audioState.muted) },
+                            modifier = Modifier.height(48.dp)
+                        ) { Text(if (audioState.muted) "Unmute" else "Mute") }
+                    }
+                    Text("Volume: ${(audioState.volume * 100).toInt()}%", style = MaterialTheme.typography.labelMedium, color = LuminousCyan)
+                    Slider(
+                        value = audioState.volume,
+                        onValueChange = { viewModel.audioPlayer.setVolume(it) },
+                        valueRange = 0f..1f
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = { showAudioDialog = false }, modifier = Modifier.height(48.dp)) { Text("Done") }
+            }
         )
     }
 }

@@ -89,6 +89,20 @@ data class LocalTaskRecord(
     val startedAt: String
 )
 
+data class MirrorEntry(
+    val name: String,
+    val url: String,
+    val isDir: Boolean
+)
+
+data class RemoteApiFile(
+    val name: String,
+    val path: String,
+    val isDirectory: Boolean,
+    val sizeBytes: Long,
+    val modifiedMs: Long
+)
+
 /**
  * Real OkHttp REST + WebSocket client for the MoonVM Local Automation Server (127.0.0.1:7788).
  */
@@ -272,7 +286,13 @@ class LocalAutomationClient {
     suspend fun installDependencies(): Result<String> = postAction("/api/system/dependencies", JSONObject())
         .map { it.optString("taskId") }
 
-    suspend fun startIsoDownload(url: String, filename: String, sha256: String?, allowCustomHttps: Boolean = false): Result<String> =
+    suspend fun startIsoDownload(
+        url: String,
+        filename: String,
+        sha256: String?,
+        allowCustomHttps: Boolean = false,
+        targetDir: String = "isos"
+    ): Result<String> =
         postAction(
             "/api/isos/download",
             JSONObject()
@@ -280,6 +300,7 @@ class LocalAutomationClient {
                 .put("filename", filename)
                 .put("sha256", sha256 ?: JSONObject.NULL)
                 .put("allowCustomHttps", allowCustomHttps)
+                .put("targetDir", targetDir)
         ).map { it.optString("taskId") }
 
     suspend fun createVm(
@@ -319,6 +340,113 @@ class LocalAutomationClient {
 
     suspend fun cancelTask(taskId: String): Result<JSONObject> =
         postAction("/api/automation/cancel", JSONObject().put("taskId", taskId))
+
+    suspend fun setRemoteAudio(enable: Boolean): Result<JSONObject> =
+        postAction("/api/system/audio", JSONObject().put("enable", enable))
+
+    suspend fun killAllRemote(): Result<JSONObject> =
+        postAction("/api/system/kill-all", JSONObject())
+
+    suspend fun listMirrorDirectory(url: String): Result<Pair<String, List<MirrorEntry>>> = withContext(Dispatchers.IO) {
+        try {
+            val encoded = java.net.URLEncoder.encode(url, "UTF-8")
+            client.newCall(authRequest("/api/mirrors/list?url=$encoded")).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                val json = if (raw.isNotBlank()) JSONObject(raw) else JSONObject()
+                if (!resp.isSuccessful) {
+                    return@withContext Result.failure(IllegalStateException(json.optString("error", "HTTP ${resp.code}")))
+                }
+                val resolvedUrl = json.optString("url", url)
+                val arr = json.optJSONArray("entries") ?: JSONArray()
+                val list = (0 until arr.length()).map { i ->
+                    val o = arr.getJSONObject(i)
+                    MirrorEntry(
+                        name = o.optString("name"),
+                        url = o.optString("url"),
+                        isDir = o.optBoolean("isDir", false)
+                    )
+                }
+                Result.success(resolvedUrl to list)
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun listApiFiles(dirPath: String): Result<Pair<String, List<RemoteApiFile>>> = withContext(Dispatchers.IO) {
+        try {
+            val encoded = java.net.URLEncoder.encode(dirPath, "UTF-8")
+            client.newCall(authRequest("/api/files/list?path=$encoded")).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                val json = if (raw.isNotBlank()) JSONObject(raw) else JSONObject()
+                if (!resp.isSuccessful) {
+                    return@withContext Result.failure(IllegalStateException(json.optString("error", "HTTP ${resp.code}")))
+                }
+                val resolvedDir = json.optString("dir", dirPath)
+                val arr = json.optJSONArray("files") ?: JSONArray()
+                val list = (0 until arr.length()).map { i ->
+                    val o = arr.getJSONObject(i)
+                    RemoteApiFile(
+                        name = o.optString("name"),
+                        path = o.optString("path"),
+                        isDirectory = o.optBoolean("isDirectory", false),
+                        sizeBytes = o.optLong("sizeBytes", 0L),
+                        modifiedMs = o.optLong("modifiedMs", 0L)
+                    )
+                }
+                Result.success(resolvedDir to list)
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun uploadBytesToApi(destPath: String, bytes: ByteArray): Result<Long> = withContext(Dispatchers.IO) {
+        try {
+            val encoded = java.net.URLEncoder.encode(destPath, "UTF-8")
+            val body = bytes.toRequestBody("application/octet-stream".toMediaType())
+            val reqBuilder = Request.Builder()
+                .url("${baseUrl.trimEnd('/')}/api/files/upload?path=$encoded")
+                .post(body)
+            if (apiToken.isNotBlank()) reqBuilder.header("Authorization", "Bearer $apiToken")
+            client.newCall(reqBuilder.build()).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                val json = if (raw.isNotBlank()) JSONObject(raw) else JSONObject()
+                if (!resp.isSuccessful) {
+                    return@withContext Result.failure(IllegalStateException(json.optString("error", "HTTP ${resp.code}")))
+                }
+                Result.success(json.optLong("sizeBytes", bytes.size.toLong()))
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun downloadFileFromApi(filePath: String, output: java.io.OutputStream): Result<Long> = withContext(Dispatchers.IO) {
+        try {
+            val encoded = java.net.URLEncoder.encode(filePath, "UTF-8")
+            client.newCall(authRequest("/api/files/download?path=$encoded")).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    return@withContext Result.failure(IllegalStateException("HTTP ${resp.code}"))
+                }
+                val input = resp.body?.byteStream() ?: return@withContext Result.failure(IllegalStateException("Empty body"))
+                var total = 0L
+                val buf = ByteArray(16384)
+                output.use { out ->
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                        total += n
+                    }
+                    out.flush()
+                }
+                Result.success(total)
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
 
     private suspend fun postAction(path: String, payload: JSONObject): Result<JSONObject> = withContext(Dispatchers.IO) {
         try {

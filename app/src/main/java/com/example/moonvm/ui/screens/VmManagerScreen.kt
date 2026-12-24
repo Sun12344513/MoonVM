@@ -27,11 +27,13 @@ import androidx.compose.material.icons.outlined.DesktopWindows
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Eject
 import androidx.compose.material.icons.outlined.Pause
+import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.PowerSettingsNew
 import androidx.compose.material.icons.outlined.RestartAlt
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.Stop
+import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -61,6 +63,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.moonvm.localapi.LocalVmRecord
+import com.example.moonvm.localvm.InAppVm
 import com.example.moonvm.model.DiskFormat
 import com.example.moonvm.model.FirmwareType
 import com.example.moonvm.model.HostProfile
@@ -99,6 +102,9 @@ fun VmManagerScreen(
     val vmsState by viewModel.vmsState.collectAsStateWithLifecycle()
     val hostsState by viewModel.hostsState.collectAsStateWithLifecycle()
     val localVms by viewModel.localVms.collectAsStateWithLifecycle()
+    val inAppVms by viewModel.inAppVms.collectAsStateWithLifecycle()
+    val localAccounts by viewModel.localAccounts.collectAsStateWithLifecycle()
+    val activeLocalAccountId by viewModel.activeLocalAccountId.collectAsStateWithLifecycle()
     val searchQuery by viewModel.globalSearch.collectAsStateWithLifecycle()
 
     val hosts = (hostsState as? UiState.Success)?.data ?: emptyList()
@@ -109,9 +115,15 @@ fun VmManagerScreen(
     val filteredLocalVms = if (searchQuery.isBlank()) localVms else localVms.filter {
         it.name.contains(searchQuery, true) || it.osPreset.contains(searchQuery, true)
     }
+    val filteredInAppVms = if (searchQuery.isBlank()) inAppVms else inAppVms.filter {
+        it.name.contains(searchQuery, true) || it.osPreset.contains(searchQuery, true)
+    }
 
     var editingVm by remember { mutableStateOf<VmConfig?>(null) }
     var showCreateDialog by remember { mutableStateOf(false) }
+    var showCreateInAppDialog by remember { mutableStateOf(false) }
+    var consoleInAppVm by remember { mutableStateOf<InAppVm?>(null) }
+    var confirmDeleteInAppVm by remember { mutableStateOf<InAppVm?>(null) }
     var previewVm by remember { mutableStateOf<VmConfig?>(null) }
     var confirmDeleteVm by remember { mutableStateOf<VmConfig?>(null) }
     var confirmForceStopVm by remember { mutableStateOf<VmConfig?>(null) }
@@ -141,14 +153,96 @@ fun VmManagerScreen(
                 Spacer(Modifier.height(12.dp))
                 SectionHeader(
                     title = "Virtual Machines",
-                    subtitle = "Safe structured QEMU configurations & lifecycle controls",
+                    subtitle = "Termux QEMU, Synced Hosts & In-App VMs (No Termux)",
                     trailing = {
-                        OutlinedButton(
-                            onClick = onOpenAutoSetup,
-                            modifier = Modifier.height(48.dp)
-                        ) { Text("Auto Setup") }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            OutlinedButton(
+                                onClick = { showCreateInAppDialog = true },
+                                modifier = Modifier.height(48.dp).testTag("new_inapp_vm_button")
+                            ) { Text("In-App VM") }
+                            OutlinedButton(
+                                onClick = onOpenAutoSetup,
+                                modifier = Modifier.height(48.dp)
+                            ) { Text("Auto Setup") }
+                        }
                     }
                 )
+            }
+
+            if (filteredInAppVms.isNotEmpty()) {
+                item {
+                    Text(
+                        "In-App VMs — No Termux (${filteredInAppVms.size})",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = StatusRunning
+                    )
+                }
+                items(filteredInAppVms, key = { "inapp_${it.id}" }) { ivm ->
+                    val isRunning = ivm.status == "RUNNING"
+                    val statusEnum = if (isRunning) VmStatus.RUNNING else VmStatus.STOPPED
+                    GlassCard(modifier = Modifier.fillMaxWidth(), borderColor = StatusRunning.copy(alpha = 0.35f)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(ivm.name, style = MaterialTheme.typography.titleMedium)
+                                Text(
+                                    "${ivm.osPreset} • ${ivm.architecture} • Stored in app (No Termux)",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TextSecondary
+                                )
+                            }
+                            VmStatusPill(statusEnum)
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "${ivm.cpuCores} vCPU | ${ivm.ramMb} MB RAM | ${ivm.diskGb} GB | Audio ${if (ivm.audioEnabled) "ON" else "OFF"} | User: ${ivm.defaultUser}",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
+                            color = LuminousCyan
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = { viewModel.setInAppVmStatus(ivm.id, running = !isRunning) },
+                                colors = ButtonDefaults.buttonColors(containerColor = if (isRunning) StatusWarning else StatusRunning),
+                                modifier = Modifier.height(48.dp)
+                            ) {
+                                Icon(if (isRunning) Icons.Outlined.Stop else Icons.Outlined.PlayArrow, null, Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text(if (isRunning) "Stop" else "Boot")
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    if (!isRunning) viewModel.setInAppVmStatus(ivm.id, running = true)
+                                    consoleInAppVm = ivm
+                                },
+                                modifier = Modifier.height(48.dp)
+                            ) {
+                                Icon(Icons.Outlined.Terminal, null, tint = LuminousCyan, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Console", color = LuminousCyan)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    viewModel.createInAppSnapshot(ivm.id, "snap_${System.currentTimeMillis() % 100000}")
+                                },
+                                modifier = Modifier.height(48.dp)
+                            ) {
+                                Icon(Icons.Outlined.PhotoCamera, null, Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Snapshot")
+                            }
+                            IconButton(onClick = { confirmDeleteInAppVm = ivm }) {
+                                Icon(Icons.Outlined.DeleteOutline, contentDescription = "Delete In-App VM", tint = StatusError)
+                            }
+                        }
+                    }
+                }
             }
 
             if (filteredLocalVms.isNotEmpty()) {
@@ -252,15 +346,15 @@ fun VmManagerScreen(
                 }
             }
 
-            if (hosts.isEmpty() && filteredLocalVms.isEmpty()) {
+            if (hosts.isEmpty() && filteredLocalVms.isEmpty() && filteredInAppVms.isEmpty()) {
                 item {
                     EmptyWorkstationState(
                         icon = Icons.Outlined.Code,
                         title = "No VMs Yet",
-                        description = "Initialize the local Termux Automation Server and use OS Library for 1-click installs, or add an SSH host profile on the Dashboard."
+                        description = "Tap 'In-App VM' to run a persistent VM directly inside MoonVM (no Termux required), or initialize Termux Automation Server."
                     )
                 }
-            } else if (vms.isEmpty() && filteredLocalVms.isEmpty()) {
+            } else if (vms.isEmpty() && filteredLocalVms.isEmpty() && filteredInAppVms.isEmpty()) {
                 item {
                     EmptyWorkstationState(
                         icon = Icons.Outlined.DesktopWindows,
@@ -493,6 +587,44 @@ fun VmManagerScreen(
                 }
             },
             dismissButton = { TextButton(onClick = { confirmDeleteLocalVm = null }) { Text("Cancel") } }
+        )
+    }
+
+    if (showCreateInAppDialog) {
+        val defaultUser = localAccounts.firstOrNull { it.id == activeLocalAccountId }?.username ?: "user"
+        CreateInAppVmDialog(
+            defaultUser = defaultUser,
+            onDismiss = { showCreateInAppDialog = false },
+            onCreate = { n, os, a, cpu, ram, disk, audio ->
+                viewModel.createInAppVm(n, os, a, cpu, ram, disk, audio)
+            }
+        )
+    }
+
+    consoleInAppVm?.let { ivm ->
+        InAppVmConsoleDialog(
+            vm = ivm,
+            rootDir = viewModel.inAppVmStore.rootfsDir(ivm.id),
+            accounts = localAccounts,
+            onDismiss = { consoleInAppVm = null }
+        )
+    }
+
+    confirmDeleteInAppVm?.let { ivm ->
+        AlertDialog(
+            onDismissRequest = { confirmDeleteInAppVm = null },
+            title = { Text("Delete In-App VM '${ivm.name}'?") },
+            text = { Text("Removes this VM, its rootfs files, and all snapshots stored inside MoonVM app storage.") },
+            confirmButton = {
+                Button(
+                    onClick = { viewModel.deleteInAppVm(ivm.id); confirmDeleteInAppVm = null },
+                    colors = ButtonDefaults.buttonColors(containerColor = StatusError),
+                    modifier = Modifier.height(48.dp)
+                ) { Text("Delete") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDeleteInAppVm = null }, modifier = Modifier.height(48.dp)) { Text("Cancel") }
+            }
         )
     }
 }

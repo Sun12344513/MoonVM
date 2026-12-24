@@ -6,6 +6,11 @@ import android.net.Uri
 import android.provider.DocumentsContract
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.moonvm.audio.VmAudioPlayer
+import com.example.moonvm.audio.VmAudioState
+import com.example.moonvm.auth.LocalAccount
+import com.example.moonvm.auth.LocalAccountManager
+import com.example.moonvm.auth.MoonVmAccountRole
 import com.example.moonvm.automation.AutomationEngine
 import com.example.moonvm.automation.AutomationTask
 import com.example.moonvm.automation.AutomationTaskType
@@ -20,9 +25,14 @@ import com.example.moonvm.localapi.LocalServerStatus
 import com.example.moonvm.localapi.LocalSystemInfo
 import com.example.moonvm.localapi.LocalTaskRecord
 import com.example.moonvm.localapi.LocalVmRecord
+import com.example.moonvm.localapi.MirrorEntry
 import com.example.moonvm.localapi.OsCatalogEntry
+import com.example.moonvm.localapi.RemoteApiFile
 import com.example.moonvm.localapi.TermuxBridge
 import com.example.moonvm.localapi.TermuxEnvStatus
+import com.example.moonvm.localvm.InAppVm
+import com.example.moonvm.localvm.InAppVmStore
+import com.example.moonvm.service.MoonVmKeepAliveService
 import com.example.moonvm.model.AuthMethod
 import com.example.moonvm.model.DiskFormat
 import com.example.moonvm.model.FileEntry
@@ -81,6 +91,9 @@ class MoonVmViewModel(
 
     val sshManager = SshManager(File(appContext.filesDir, "moonvm_known_hosts").absolutePath)
     val rfbClient = RfbClient()
+    val audioPlayer = VmAudioPlayer()
+    val accountManager = LocalAccountManager(appContext)
+    val inAppVmStore = InAppVmStore(appContext)
     val automationEngine = AutomationEngine()
     val errorManager = ErrorManager()
     val autoSetupRunner = TermuxAutoSetupRunner(appContext, sshManager)
@@ -89,6 +102,7 @@ class MoonVmViewModel(
         baseUrl = vault.getSecret("local_api_url")?.takeIf { it.isNotBlank() } ?: "http://127.0.0.1:7788"
         apiToken = vault.getSecret("local_api_token").orEmpty()
     }
+    private val localPrefs = appContext.getSharedPreferences("moonvm_runtime_prefs", Context.MODE_PRIVATE)
 
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
     private val logSeq = AtomicLong(1L)
@@ -115,6 +129,13 @@ class MoonVmViewModel(
     val localIsos: StateFlow<List<LocalIsoRecord>> = localApi.localIsos
     val localTasks: StateFlow<List<LocalTaskRecord>> = localApi.localTasks
     val localWsEvents: StateFlow<List<String>> = localApi.wsEvents
+    val audioState: StateFlow<VmAudioState> = audioPlayer.state
+    val localAccounts: StateFlow<List<LocalAccount>> = accountManager.accounts
+    val activeLocalAccountId: StateFlow<String?> = accountManager.activeAccountId
+    val inAppVms: StateFlow<List<InAppVm>> = inAppVmStore.vms
+
+    private val _backgroundEnabled = MutableStateFlow(localPrefs.getBoolean("bg_service_enabled", false))
+    val backgroundEnabled: StateFlow<Boolean> = _backgroundEnabled.asStateFlow()
 
     private val _termuxEnv = MutableStateFlow(TermuxBridge.inspectDevice(appContext))
     val termuxEnv: StateFlow<TermuxEnvStatus> = _termuxEnv.asStateFlow()
@@ -1313,9 +1334,16 @@ class MoonVmViewModel(
                 return@launch
             }
             val allowCustom = !customUrl.isNullOrBlank()
-            val dlRes = localApi.startIsoDownload(url, entry.isoFilename, entry.sha256, allowCustomHttps = allowCustom)
+            val isDiskImage = entry.imageFormat.lowercase() != "iso"
+            val targetDir = if (isDiskImage) "disks" else "isos"
+            val dlRes = localApi.startIsoDownload(url, entry.isoFilename, entry.sha256, allowCustomHttps = allowCustom, targetDir = targetDir)
             dlRes.onSuccess { taskId ->
-                addLog(LogCategory.SETUP, LogLevel.INFO, "Queued ISO download for ${entry.name} (task $taskId)")
+                addLog(LogCategory.SETUP, LogLevel.INFO, "Queued ${entry.imageFormat.uppercase()} download for ${entry.name} (task $taskId)")
+                if (isDiskImage) {
+                    notify("Downloading ${entry.isoFilename} to ~/MoonVM/VirtualDisks/. Check Automation for progress.")
+                    localApi.refreshAll()
+                    return@onSuccess
+                }
                 val isoPath = "${sys.storageRoot.trimEnd('/')}/ISOs/${entry.isoFilename}"
                 val vmRes = localApi.createVm(
                     name = vmName.trim().ifEmpty { entry.name },
@@ -1336,8 +1364,44 @@ class MoonVmViewModel(
                     notify("VM creation failed: ${err.message}")
                 }
             }.onFailure { err ->
-                errorManager.recordClassified("ISO Download", "Download Failed", err.message ?: "ISO download failed")
-                notify("ISO download failed: ${err.message}")
+                errorManager.recordClassified("ISO Download", "Download Failed", err.message ?: "Image download failed")
+                notify("Image download failed: ${err.message}")
+            }
+        }
+    }
+
+    fun downloadImageUrlToLocal(url: String, customFilename: String?, saveToDisks: Boolean) {
+        val cleanUrl = url.trim()
+        if (!cleanUrl.startsWith("https://")) {
+            notify("Only HTTPS URLs are supported for image downloads.")
+            return
+        }
+        val derivedName = customFilename?.trim()?.takeIf { it.isNotEmpty() }
+            ?: cleanUrl.substringBefore('?').substringBefore('#').substringAfterLast('/')
+                .takeIf { it.contains('.') }
+            ?: if (saveToDisks) "image.img" else "image.iso"
+        val targetDir = if (saveToDisks) "disks" else "isos"
+        viewModelScope.launch {
+            val sys = localApi.fetchSystem().getOrNull()
+            if (sys == null) {
+                errorManager.recordClassified("Automation", "Automation Server Offline", "Start the Termux Automation Server on 127.0.0.1:7788 first.")
+                notify("Automation Server offline. Initialize MoonVM first.")
+                return@launch
+            }
+            localApi.startIsoDownload(
+                url = cleanUrl,
+                filename = derivedName,
+                sha256 = null,
+                allowCustomHttps = true,
+                targetDir = targetDir
+            ).onSuccess { taskId ->
+                val folder = if (saveToDisks) "VirtualDisks" else "ISOs"
+                addLog(LogCategory.SETUP, LogLevel.INFO, "Queued image download '$derivedName' -> ~/MoonVM/$folder/ (task $taskId)")
+                notify("Downloading '$derivedName' to ~/MoonVM/$folder/")
+                localApi.refreshAll()
+            }.onFailure { err ->
+                errorManager.recordClassified("Image Download", "Download Failed", err.message ?: "Image download failed")
+                notify("Download failed: ${err.message}")
             }
         }
     }
@@ -1538,8 +1602,228 @@ class MoonVmViewModel(
         }
     }
 
+    fun runInstallFullXfceDesktop(host: HostProfile) {
+        val cfg = requireTermuxSsh(host) ?: return
+        autoSetupJob?.cancel()
+        autoSetupJob = viewModelScope.launch {
+            autoSetupRunner.installFullXfceDesktop(cfg)
+                .onSuccess { notify("Full XFCE4 Desktop installed (Chromium, Terminal F4, Text Editor, Audio — NO noVNC)") }
+                .onFailure { notify("XFCE setup failed: ${it.message?.take(140)}") }
+        }
+    }
+
+    fun startRemoteVmAudio(host: HostProfile?) {
+        viewModelScope.launch {
+            // Try Local API first, fallback to SSH
+            val apiRes = localApi.setRemoteAudio(true)
+            if (apiRes.isSuccess) {
+                audioPlayer.connect(viewModelScope, "127.0.0.1", 4714)
+                notify("VM Audio enabled (PulseAudio TCP :4714)")
+                return@launch
+            }
+            val cfg = host?.let { buildSshConfigForHost(it) }
+            if (cfg != null) {
+                autoSetupRunner.startPulseAudioTcp(cfg)
+                    .onSuccess {
+                        audioPlayer.connect(viewModelScope, "127.0.0.1", 4714)
+                        notify("VM Audio stream started")
+                    }
+                    .onFailure { notify("Audio start failed: ${it.message}") }
+            } else {
+                audioPlayer.connect(viewModelScope, "127.0.0.1", 4714)
+                notify("Attempting direct PCM audio stream on 127.0.0.1:4714...")
+            }
+        }
+    }
+
+    fun toggleVmAudio(connectIfOff: Boolean, host: String = "127.0.0.1", port: Int = 4714) {
+        if (audioState.value.connected || audioState.value.connecting) {
+            audioPlayer.disconnect("Audio Muted / Off")
+        } else if (connectIfOff) {
+            audioPlayer.connect(viewModelScope, host, port)
+        }
+    }
+
+    fun setBackgroundRunning(enabled: Boolean) {
+        _backgroundEnabled.value = enabled
+        localPrefs.edit().putBoolean("bg_service_enabled", enabled).apply()
+        if (enabled) {
+            MoonVmKeepAliveService.start(appContext, "Keeping MoonVM connections active")
+            notify("Background Running turned ON")
+        } else {
+            MoonVmKeepAliveService.stop(appContext)
+            notify("Background Running turned OFF")
+        }
+    }
+
+    // --- In-App Local VMs (No Termux Required) ---
+    fun createInAppVm(
+        name: String,
+        osPreset: String,
+        arch: String,
+        cpuCores: Int,
+        ramMb: Int,
+        diskGb: Int,
+        audio: Boolean
+    ): InAppVm {
+        val defaultUser = accountManager.activeAccount()?.username ?: "user"
+        val vm = inAppVmStore.createVm(name, osPreset, arch, cpuCores, ramMb, diskGb, audio, defaultUser)
+        addLog(LogCategory.QEMU, LogLevel.INFO, "Created In-App VM '${vm.name}' (No Termux, stored in app storage)")
+        notify("Created In-App VM '${vm.name}' (No Termux)")
+        return vm
+    }
+
+    fun setInAppVmStatus(vmId: String, running: Boolean) {
+        inAppVmStore.setStatus(vmId, if (running) "RUNNING" else "STOPPED")
+        notify(if (running) "In-App VM booted" else "In-App VM stopped")
+    }
+
+    fun deleteInAppVm(vmId: String) {
+        inAppVmStore.deleteVm(vmId)
+        notify("In-App VM deleted")
+    }
+
+    fun createInAppSnapshot(vmId: String, snapName: String) {
+        inAppVmStore.createSnapshot(vmId, snapName)
+            .onSuccess { notify("Snapshot '${it.name}' saved inside app storage") }
+            .onFailure { notify("Snapshot failed: ${it.message}") }
+    }
+
+    // --- Local Accounts (root / administrator / user) ---
+    fun createLocalAccount(
+        username: String,
+        email: String,
+        password: String,
+        role: MoonVmAccountRole
+    ): Result<LocalAccount> {
+        val res = accountManager.createAccount(username, email, password, role)
+        res.onSuccess {
+            addLog(LogCategory.SYSTEM, LogLevel.INFO, "Created verified account '${it.username}' (role=${it.role.cliName})")
+            notify("Created ${it.role.label} account '${it.username}'")
+        }
+        return res
+    }
+
+    fun selectLocalAccount(id: String) {
+        accountManager.setActiveAccount(id)
+        notify("Switched active account")
+    }
+
+    fun deleteLocalAccount(id: String) {
+        accountManager.deleteAccount(id)
+        notify("Deleted local account")
+    }
+
+    // --- Direct Mirror Browser & Arbitrary Path Upload/Download ---
+    suspend fun browseMirrorDirectory(url: String): Result<Pair<String, List<MirrorEntry>>> =
+        localApi.listMirrorDirectory(url)
+
+    suspend fun listApiPathFiles(dirPath: String): Result<Pair<String, List<RemoteApiFile>>> =
+        localApi.listApiFiles(dirPath)
+
+    fun uploadUriToApiPath(uri: Uri, targetDir: String, filename: String, onDone: () -> Unit = {}) {
+        val cleanDir = targetDir.trim().ifBlank { "~/MoonVM/Shared" }.trimEnd('/')
+        val destPath = "$cleanDir/$filename"
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val bytes = appContext.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    ?: throw IllegalStateException("Cannot read selected file")
+                val res = localApi.uploadBytesToApi(destPath, bytes)
+                withContext(Dispatchers.Main) {
+                    res.onSuccess { sz ->
+                        addLog(LogCategory.FILES, LogLevel.INFO, "Uploaded $filename ($sz bytes) -> $destPath")
+                        notify("Uploaded $filename to $destPath")
+                        onDone()
+                    }.onFailure { err ->
+                        notify("Upload failed: ${err.message}")
+                    }
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) { notify("Upload failed: ${e.message}") }
+            }
+        }
+    }
+
+    fun uploadUriToInAppVm(vmId: String?, uri: Uri, targetSubPath: String, filename: String, onDone: () -> Unit = {}) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val dir = inAppVmStore.resolveSafePath(vmId, targetSubPath)
+                dir.mkdirs()
+                val dest = File(dir, filename)
+                val input = appContext.contentResolver.openInputStream(uri)
+                    ?: throw IllegalStateException("Cannot read selected file")
+                var total = 0L
+                input.use { src ->
+                    dest.outputStream().use { dst ->
+                        total = src.copyTo(dst)
+                    }
+                }
+                withContext(Dispatchers.Main) {
+                    notify("Saved $filename ($total bytes) into In-App VM storage")
+                    onDone()
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) { notify("In-App upload failed: ${e.message}") }
+            }
+        }
+    }
+
+    fun downloadApiFileToUri(filePath: String, destUri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val out = appContext.contentResolver.openOutputStream(destUri)
+                    ?: throw IllegalStateException("Cannot open destination URI")
+                val res = localApi.downloadFileFromApi(filePath, out)
+                withContext(Dispatchers.Main) {
+                    res.onSuccess { bytes -> notify("Downloaded ($bytes bytes)") }
+                        .onFailure { err -> notify("Download failed: ${err.message}") }
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) { notify("Download failed: ${e.message}") }
+            }
+        }
+    }
+
+    fun downloadInAppFileToUri(file: File, destUri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val out = appContext.contentResolver.openOutputStream(destUri)
+                    ?: throw IllegalStateException("Cannot open destination URI")
+                var total = 0L
+                file.inputStream().use { src ->
+                    out.use { dst -> total = src.copyTo(dst) }
+                }
+                withContext(Dispatchers.Main) { notify("Exported ${file.name} ($total bytes)") }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) { notify("Export failed: ${e.message}") }
+            }
+        }
+    }
+
+    /** Stops all MoonVM VMs, Termux server/QEMU/PulseAudio, background service, and triggers app exit. */
+    fun killAllAndPrepareExit(host: HostProfile?, onReadyToExit: () -> Unit) {
+        viewModelScope.launch {
+            runCatching { inAppVmStore.stopAll() }
+            runCatching { audioPlayer.disconnect("Stopped") }
+            runCatching { rfbClient.disconnect() }
+            runCatching { sshManager.closeAll() }
+            runCatching { MoonVmKeepAliveService.stop(appContext) }
+            _backgroundEnabled.value = false
+            localPrefs.edit().putBoolean("bg_service_enabled", false).apply()
+
+            runCatching { localApi.killAllRemote() }
+            val cfg = host?.let { buildSshConfigForHost(it) }
+            if (cfg != null) {
+                runCatching { autoSetupRunner.killAllRemote(cfg) }
+            }
+            localApi.close()
+            onReadyToExit()
+        }
+    }
+
     override fun onCleared() {
         autoSetupJob?.cancel()
+        audioPlayer.disconnect()
         localApi.close()
         sshManager.closeAll()
         rfbClient.disconnect()

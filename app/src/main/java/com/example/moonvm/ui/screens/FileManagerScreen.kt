@@ -46,17 +46,24 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.moonvm.localapi.RemoteApiFile
 import com.example.moonvm.model.FileEntry
 import com.example.moonvm.model.TransferStatus
+import kotlinx.coroutines.launch
+import java.io.File
 import com.example.moonvm.model.UiState
 import com.example.moonvm.monitor.DeviceTelemetry
 import com.example.moonvm.ui.components.EmptyWorkstationState
@@ -91,34 +98,93 @@ fun FileManagerScreen(viewModel: MoonVmViewModel) {
     val hosts = (hostsState as? UiState.Success)?.data ?: emptyList()
     val activeHost = hosts.firstOrNull { it.id == selectedHostId } ?: hosts.firstOrNull()
 
-    // Strict separation between HOST FILES (SAF) and GUEST FILES (SFTP)
-    var paneMode by remember { mutableStateOf("HOST") }
-    var search by remember { mutableStateOf("") }
+    val scope = rememberCoroutineScope()
+    val inAppVms by viewModel.inAppVms.collectAsStateWithLifecycle()
+
+    // Strict separation between HOST (SAF), GUEST (SFTP), and API / IN-APP PATH
+    var paneMode by rememberSaveable { mutableStateOf("HOST") }
+    var search by rememberSaveable { mutableStateOf("") }
     var showMkdirDialog by remember { mutableStateOf(false) }
     var folderNameInput by remember { mutableStateOf("") }
     var renameTarget by remember { mutableStateOf<FileEntry?>(null) }
     var renameInput by remember { mutableStateOf("") }
     var pendingDownloadEntry by remember { mutableStateOf<FileEntry?>(null) }
 
+    // Custom Termux API / In-App VM path upload & download state
+    var pathTargetType by rememberSaveable { mutableStateOf("TERMUX") } // TERMUX or INAPP
+    var apiPathInput by rememberSaveable { mutableStateOf("~/MoonVM/Shared") }
+    var apiFiles by remember { mutableStateOf<List<RemoteApiFile>>(emptyList()) }
+    var apiFilesLoading by remember { mutableStateOf(false) }
+    var apiFilesError by remember { mutableStateOf<String?>(null) }
+    var pendingApiDownload by remember { mutableStateOf<RemoteApiFile?>(null) }
+
+    var selectedInAppVmId by rememberSaveable { mutableStateOf<String?>(null) }
+    var inAppSubPath by rememberSaveable { mutableStateOf("") }
+    var inAppFiles by remember { mutableStateOf<List<File>>(emptyList()) }
+    var pendingInAppDownload by remember { mutableStateOf<File?>(null) }
+
+    fun refreshApiFiles(dir: String = apiPathInput) {
+        apiFilesLoading = true
+        apiFilesError = null
+        scope.launch {
+            viewModel.listApiPathFiles(dir)
+                .onSuccess { (resolved, list) ->
+                    apiPathInput = resolved
+                    apiFiles = list
+                }
+                .onFailure { err ->
+                    apiFilesError = err.message ?: "Local API offline"
+                }
+            apiFilesLoading = false
+        }
+    }
+
+    fun refreshInAppFiles() {
+        inAppFiles = viewModel.inAppVmStore.listFiles(selectedInAppVmId, inAppSubPath)
+    }
+
+    LaunchedEffect(paneMode, pathTargetType, selectedInAppVmId, inAppSubPath) {
+        if (paneMode == "PATH") {
+            if (pathTargetType == "INAPP") refreshInAppFiles()
+            else if (apiFiles.isEmpty()) refreshApiFiles(apiPathInput)
+        }
+    }
+
     val pickHostFolder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) viewModel.setHostTreeUri(uri)
     }
 
     val pickUploadFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null && activeHost != null) {
+        if (uri != null) {
             val name = context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
                 if (it.moveToFirst()) it.getString(0) else null
             } ?: "upload_${System.currentTimeMillis()}"
-            viewModel.uploadUriToGuest(activeHost, uri, name)
+            if (paneMode == "PATH") {
+                if (pathTargetType == "TERMUX") {
+                    viewModel.uploadUriToApiPath(uri, apiPathInput, name) { refreshApiFiles(apiPathInput) }
+                } else {
+                    viewModel.uploadUriToInAppVm(selectedInAppVmId, uri, inAppSubPath, name) { refreshInAppFiles() }
+                }
+            } else if (activeHost != null) {
+                viewModel.uploadUriToGuest(activeHost, uri, name)
+            }
         }
     }
 
     val createDownloadFile = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri ->
-        val entry = pendingDownloadEntry
-        if (uri != null && entry != null && activeHost != null) {
-            viewModel.downloadGuestFileToUri(activeHost, entry, uri)
+        if (uri != null) {
+            val entry = pendingDownloadEntry
+            val apiFile = pendingApiDownload
+            val localFile = pendingInAppDownload
+            when {
+                entry != null && activeHost != null -> viewModel.downloadGuestFileToUri(activeHost, entry, uri)
+                apiFile != null -> viewModel.downloadApiFileToUri(apiFile.path, uri)
+                localFile != null -> viewModel.downloadInAppFileToUri(localFile, uri)
+            }
         }
         pendingDownloadEntry = null
+        pendingApiDownload = null
+        pendingInAppDownload = null
     }
 
     Column(
@@ -134,7 +200,7 @@ fun FileManagerScreen(viewModel: MoonVmViewModel) {
             FilterChip(
                 selected = paneMode == "HOST",
                 onClick = { paneMode = "HOST" },
-                label = { Text("HOST FILES (SAF)") }
+                label = { Text("HOST (SAF)") }
             )
             FilterChip(
                 selected = paneMode == "GUEST",
@@ -142,15 +208,26 @@ fun FileManagerScreen(viewModel: MoonVmViewModel) {
                     paneMode = "GUEST"
                     if (activeHost != null && guestFiles.isEmpty()) viewModel.listGuestFiles(activeHost)
                 },
-                label = { Text("GUEST FILES (SFTP)") }
+                label = { Text("GUEST (SFTP)") }
             )
-            OutlinedButton(onClick = { showMkdirDialog = true }, modifier = Modifier.height(48.dp)) {
-                Icon(Icons.Outlined.CreateNewFolder, null, Modifier.size(16.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("New Folder")
+            FilterChip(
+                selected = paneMode == "PATH",
+                onClick = { paneMode = "PATH" },
+                label = { Text("UPLOAD / PATH") },
+                modifier = Modifier.testTag("files_path_mode_chip")
+            )
+            if (paneMode != "PATH") {
+                OutlinedButton(onClick = { showMkdirDialog = true }, modifier = Modifier.height(48.dp)) {
+                    Icon(Icons.Outlined.CreateNewFolder, null, Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("New Folder")
+                }
             }
-            if (paneMode == "GUEST" && activeHost != null) {
-                OutlinedButton(onClick = { pickUploadFile.launch(arrayOf("*/*")) }, modifier = Modifier.height(48.dp)) {
+            if ((paneMode == "GUEST" && activeHost != null) || paneMode == "PATH") {
+                OutlinedButton(
+                    onClick = { pickUploadFile.launch(arrayOf("*/*")) },
+                    modifier = Modifier.height(48.dp).testTag("files_upload_to_path_button")
+                ) {
                     Icon(Icons.Outlined.UploadFile, null, Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
                     Text("Upload")
@@ -164,47 +241,136 @@ fun FileManagerScreen(viewModel: MoonVmViewModel) {
             }
         }
 
-        // Breadcrumb bar
-        Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(10.dp),
-            color = SlateSurface,
-            border = BorderStroke(1.dp, GlassBorder)
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text(
-                    text = if (paneMode == "HOST") {
-                        val rootName = hostTreeUri?.lastPathSegment?.replace(":", " / ") ?: "No SAF folder selected"
-                        val sub = if (hostFolderStack.isNotEmpty()) " / " + hostFolderStack.joinToString(" / ") { it.second } else ""
-                        rootName + sub
-                    } else {
-                        "${activeHost?.name ?: "Host"} : ${guestDir.ifBlank { "~" }}"
-                    },
-                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
-                    color = LuminousCyan,
-                    maxLines = 1,
-                    modifier = Modifier.weight(1f)
-                )
-                Row {
-                    if (paneMode == "HOST" && hostFolderStack.isNotEmpty()) {
-                        IconButton(onClick = { viewModel.navigateHostUp() }) {
-                            Icon(Icons.Outlined.ArrowUpward, "Parent folder", tint = TextSecondary)
+        if (paneMode == "PATH") {
+            GlassCard(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    FilterChip(
+                        selected = pathTargetType == "TERMUX",
+                        onClick = { pathTargetType = "TERMUX"; refreshApiFiles(apiPathInput) },
+                        label = { Text("Termux API Path") }
+                    )
+                    FilterChip(
+                        selected = pathTargetType == "INAPP",
+                        onClick = { pathTargetType = "INAPP"; refreshInAppFiles() },
+                        label = { Text("In-App VM Storage") }
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                if (pathTargetType == "TERMUX") {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedTextField(
+                            value = apiPathInput,
+                            onValueChange = { apiPathInput = it },
+                            label = { Text("Target Path (Termux)") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Button(
+                            onClick = { refreshApiFiles(apiPathInput) },
+                            colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue),
+                            modifier = Modifier.height(48.dp)
+                        ) { Text("Open") }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf("~/MoonVM/Shared", "~/MoonVM/ISOs", "~/MoonVM/VirtualDisks", "~").forEach { quick ->
+                            FilterChip(
+                                selected = apiPathInput == quick,
+                                onClick = { apiPathInput = quick; refreshApiFiles(quick) },
+                                label = { Text(quick) }
+                            )
                         }
                     }
-                    if (paneMode == "GUEST" && activeHost != null && guestDir.contains("/") && guestDir != "/") {
-                        IconButton(onClick = {
-                            val parent = guestDir.substringBeforeLast("/", "/").ifBlank { "/" }
-                            viewModel.listGuestFiles(activeHost, parent)
-                        }) { Icon(Icons.Outlined.ArrowUpward, "Parent directory", tint = TextSecondary) }
+                } else {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        FilterChip(
+                            selected = selectedInAppVmId == null,
+                            onClick = { selectedInAppVmId = null; inAppSubPath = "" },
+                            label = { Text("Shared Storage") }
+                        )
+                        inAppVms.forEach { ivm ->
+                            FilterChip(
+                                selected = selectedInAppVmId == ivm.id,
+                                onClick = { selectedInAppVmId = ivm.id; inAppSubPath = "" },
+                                label = { Text(ivm.name) }
+                            )
+                        }
                     }
-                    IconButton(onClick = {
-                        if (paneMode == "HOST") viewModel.refreshHostFiles()
-                        else activeHost?.let { viewModel.listGuestFiles(it) }
-                    }) { Icon(Icons.Outlined.Refresh, "Refresh", tint = LuminousCyan) }
+                    Spacer(Modifier.height(6.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedTextField(
+                            value = inAppSubPath,
+                            onValueChange = { inAppSubPath = it },
+                            label = { Text("Subfolder inside VM rootfs") },
+                            placeholder = { Text("e.g. shared or home/user") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (inAppSubPath.isNotBlank()) {
+                            IconButton(onClick = {
+                                inAppSubPath = inAppSubPath.substringBeforeLast('/', "").trim('/')
+                            }) {
+                                Icon(Icons.Outlined.ArrowUpward, "Parent folder", tint = LuminousCyan)
+                            }
+                        }
+                        IconButton(onClick = { refreshInAppFiles() }) {
+                            Icon(Icons.Outlined.Refresh, "Refresh", tint = LuminousCyan)
+                        }
+                    }
+                }
+            }
+        } else {
+            // Breadcrumb bar
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(10.dp),
+                color = SlateSurface,
+                border = BorderStroke(1.dp, GlassBorder)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = if (paneMode == "HOST") {
+                            val rootName = hostTreeUri?.lastPathSegment?.replace(":", " / ") ?: "No SAF folder selected"
+                            val sub = if (hostFolderStack.isNotEmpty()) " / " + hostFolderStack.joinToString(" / ") { it.second } else ""
+                            rootName + sub
+                        } else {
+                            "${activeHost?.name ?: "Host"} : ${guestDir.ifBlank { "~" }}"
+                        },
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
+                        color = LuminousCyan,
+                        maxLines = 1,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Row {
+                        if (paneMode == "HOST" && hostFolderStack.isNotEmpty()) {
+                            IconButton(onClick = { viewModel.navigateHostUp() }) {
+                                Icon(Icons.Outlined.ArrowUpward, "Parent folder", tint = TextSecondary)
+                            }
+                        }
+                        if (paneMode == "GUEST" && activeHost != null && guestDir.contains("/") && guestDir != "/") {
+                            IconButton(onClick = {
+                                val parent = guestDir.substringBeforeLast("/", "/").ifBlank { "/" }
+                                viewModel.listGuestFiles(activeHost, parent)
+                            }) { Icon(Icons.Outlined.ArrowUpward, "Parent directory", tint = TextSecondary) }
+                        }
+                        IconButton(onClick = {
+                            if (paneMode == "HOST") viewModel.refreshHostFiles()
+                            else activeHost?.let { viewModel.listGuestFiles(it) }
+                        }) { Icon(Icons.Outlined.Refresh, "Refresh", tint = LuminousCyan) }
+                    }
                 }
             }
         }
@@ -283,6 +449,95 @@ fun FileManagerScreen(viewModel: MoonVmViewModel) {
                             onDownload = null,
                             onDelete = { viewModel.deleteHostFile(entry) }
                         )
+                    }
+                }
+            } else if (paneMode == "PATH") {
+                if (pathTargetType == "TERMUX") {
+                    when {
+                        apiFilesLoading -> item {
+                            Row(Modifier.fillMaxWidth().padding(24.dp), horizontalArrangement = Arrangement.Center) {
+                                CircularProgressIndicator(color = LuminousCyan)
+                            }
+                        }
+                        apiFilesError != null -> item {
+                            EmptyWorkstationState(
+                                icon = Icons.Outlined.Folder,
+                                title = "Termux API Path Unavailable",
+                                description = apiFilesError.orEmpty()
+                            )
+                        }
+                        else -> {
+                            val filtered = apiFiles.filter { search.isBlank() || it.name.contains(search, true) }
+                            if (filtered.isEmpty()) {
+                                item {
+                                    GlassCard(Modifier.fillMaxWidth()) {
+                                        Text("Folder is empty. Tap Upload to send a file to $apiPathInput.", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                                    }
+                                }
+                            } else {
+                                items(filtered, key = { it.path }) { rf ->
+                                    FileRowCard(
+                                        entry = FileEntry(
+                                            name = rf.name,
+                                            path = rf.path,
+                                            isDirectory = rf.isDirectory,
+                                            sizeBytes = rf.sizeBytes,
+                                            modifiedMs = rf.modifiedMs,
+                                            permissions = if (rf.isDirectory) "drwxr-xr-x" else "-rw-r--r--",
+                                            isGuest = true
+                                        ),
+                                        onOpen = { if (rf.isDirectory) refreshApiFiles(rf.path) },
+                                        onRename = null,
+                                        onDownload = if (!rf.isDirectory) {
+                                            {
+                                                pendingApiDownload = rf
+                                                createDownloadFile.launch(rf.name)
+                                            }
+                                        } else null,
+                                        onDelete = {}
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    val filtered = inAppFiles.filter { search.isBlank() || it.name.contains(search, true) }
+                    if (filtered.isEmpty()) {
+                        item {
+                            GlassCard(Modifier.fillMaxWidth()) {
+                                Text("No files here yet. Tap Upload to store files directly inside app storage.", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+                            }
+                        }
+                    } else {
+                        items(filtered, key = { it.absolutePath }) { file ->
+                            FileRowCard(
+                                entry = FileEntry(
+                                    name = file.name,
+                                    path = file.absolutePath,
+                                    isDirectory = file.isDirectory,
+                                    sizeBytes = if (file.isFile) file.length() else 0L,
+                                    modifiedMs = file.lastModified(),
+                                    permissions = if (file.isDirectory) "drwxr-xr-x" else "-rw-r--r--",
+                                    isGuest = false
+                                ),
+                                onOpen = {
+                                    if (file.isDirectory) {
+                                        inAppSubPath = listOf(inAppSubPath.trim('/'), file.name).filter { it.isNotBlank() }.joinToString("/")
+                                    }
+                                },
+                                onRename = null,
+                                onDownload = if (file.isFile) {
+                                    {
+                                        pendingInAppDownload = file
+                                        createDownloadFile.launch(file.name)
+                                    }
+                                } else null,
+                                onDelete = {
+                                    file.deleteRecursively()
+                                    refreshInAppFiles()
+                                }
+                            )
+                        }
                     }
                 }
             } else {
