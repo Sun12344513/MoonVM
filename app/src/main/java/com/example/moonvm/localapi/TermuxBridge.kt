@@ -106,6 +106,9 @@ object TermuxBridge {
         context.startActivity(intent)
     }
 
+    fun dispatchTermuxCommand(context: Context, command: String): Result<String> =
+        dispatchTermuxBootstrap(context, command)
+
     const val ONE_LINE_BOOTSTRAP_CMD =
-        "mkdir -p ~/MoonVM && pkg update -y && pkg install -y nodejs-lts qemu-utils qemu-system-aarch64-headless curl && bash ~/MoonVM/scripts/setup-termux-server.sh"
+        "mkdir -p ~/MoonVM/{VirtualDisks,ISOs,Snapshots,Backups,logs,config,server,scripts} && pkg update -y && pkg install -y nodejs-lts qemu-utils qemu-common qemu-system-aarch64-headless curl netcat-openbsd openssh && echo '[MoonVM] Packages ready. Now tap Deploy Scripts inside MoonVM Auto Setup.'"
 }

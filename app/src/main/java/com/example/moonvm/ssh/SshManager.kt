@@ -295,6 +295,110 @@ class SshManager(private val knownHostsPath: String? = null) {
             }
         }
 
+    /**
+     * Executes a command over SSH while streaming combined stdout and stderr lines in real time.
+     * Returns exit output on exit code 0, or Result.failure with last stderr/stdout lines otherwise.
+     */
+    suspend fun execCommandStreaming(
+        cfg: SshConnectionConfig,
+        command: String,
+        onLine: (String) -> Unit
+    ): Result<String> = withContext(Dispatchers.IO) {
+        var session: Session? = null
+        var channel: ChannelExec? = null
+        val tail = ArrayDeque<String>()
+        fun pushLine(line: String) {
+            val clean = stripControlOsc(line).trimEnd()
+            if (clean.isEmpty()) return
+            synchronized(tail) {
+                tail.addLast(clean)
+                while (tail.size > 60) tail.removeFirst()
+            }
+            onLine(clean)
+        }
+        try {
+            session = buildSession(cfg)
+            session.connect(cfg.timeoutSec.coerceIn(3, 60) * 1000)
+            channel = session.openChannel("exec") as ChannelExec
+            channel.setCommand(command)
+            val stdout = channel.inputStream
+            val stderr = channel.errStream
+            channel.connect(10000)
+
+            val outBuf = StringBuilder()
+            val errBuf = StringBuilder()
+            val tmp = ByteArray(2048)
+
+            fun drain(stream: InputStream, buf: StringBuilder) {
+                while (stream.available() > 0) {
+                    val n = stream.read(tmp, 0, minOf(tmp.size, stream.available()))
+                    if (n <= 0) break
+                    buf.append(String(tmp, 0, n, StandardCharsets.UTF_8))
+                    while (true) {
+                        val nl = buf.indexOf("\n")
+                        val cr = buf.indexOf("\r")
+                        val idx = listOf(nl, cr).filter { it >= 0 }.minOrNull() ?: break
+                        pushLine(buf.substring(0, idx))
+                        buf.delete(0, idx + 1)
+                    }
+                }
+            }
+
+            while (!channel.isClosed) {
+                drain(stdout, outBuf)
+                drain(stderr, errBuf)
+                Thread.sleep(60)
+            }
+            // Final drain after channel close
+            drain(stdout, outBuf)
+            drain(stderr, errBuf)
+            if (outBuf.isNotEmpty()) pushLine(outBuf.toString())
+            if (errBuf.isNotEmpty()) pushLine(errBuf.toString())
+
+            val summary = synchronized(tail) { tail.joinToString("\n") }
+            val exitCode = channel.exitStatus
+            if (exitCode != 0) {
+                Result.failure(IllegalStateException(summary.takeLast(600).ifBlank { "Exit code $exitCode" }))
+            } else {
+                Result.success(summary)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        } finally {
+            try { channel?.disconnect() } catch (_: Exception) { }
+            try { session?.disconnect() } catch (_: Exception) { }
+        }
+    }
+
+    /**
+     * Uploads raw bytes directly to a remote path over SFTP (expanding a leading `~/` via sftp.home).
+     */
+    suspend fun sftpUploadBytes(
+        cfg: SshConnectionConfig,
+        remotePath: String,
+        bytes: ByteArray
+    ): Result<String> = withSftp(cfg) { sftp ->
+        val safePath = QemuSanitizer.safePath(remotePath)
+        val resolved = if (safePath.startsWith("~/")) {
+            sftp.home.trimEnd('/') + "/" + safePath.removePrefix("~/")
+        } else safePath
+        // Ensure parent directories exist
+        val parent = resolved.substringBeforeLast('/', "")
+        if (parent.isNotEmpty()) {
+            var current = if (parent.startsWith("/")) "" else "."
+            parent.split('/').filter { it.isNotEmpty() }.forEach { part ->
+                current = if (current == "" || current == ".") (if (parent.startsWith("/")) "/$part" else part) else "$current/$part"
+                try { sftp.stat(current) } catch (_: Exception) {
+                    try { sftp.mkdir(current) } catch (_: Exception) { }
+                }
+            }
+        }
+        sftp.put(resolved).use { it.write(bytes) }
+        resolved
+    }
+
     // --- Real SFTP Operations ---
     private suspend fun <T> withSftp(cfg: SshConnectionConfig, block: (ChannelSftp) -> T): Result<T> =
         withContext(Dispatchers.IO) {

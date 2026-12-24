@@ -92,7 +92,8 @@ fun VmManagerScreen(
     viewModel: MoonVmViewModel,
     onOpenDesktop: (VmConfig) -> Unit,
     onOpenLocalDesktop: (Int) -> Unit = {},
-    onOpenDetails: (VmConfig) -> Unit = {}
+    onOpenDetails: (VmConfig) -> Unit = {},
+    onOpenAutoSetup: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val vmsState by viewModel.vmsState.collectAsStateWithLifecycle()
@@ -140,7 +141,13 @@ fun VmManagerScreen(
                 Spacer(Modifier.height(12.dp))
                 SectionHeader(
                     title = "Virtual Machines",
-                    subtitle = "Safe structured QEMU configurations & lifecycle controls"
+                    subtitle = "Safe structured QEMU configurations & lifecycle controls",
+                    trailing = {
+                        OutlinedButton(
+                            onClick = onOpenAutoSetup,
+                            modifier = Modifier.height(48.dp)
+                        ) { Text("Auto Setup") }
+                    }
                 )
             }
 

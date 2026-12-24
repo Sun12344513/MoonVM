@@ -21,6 +21,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.AutoFixHigh
 import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.Computer
 import androidx.compose.material.icons.outlined.DeleteOutline
@@ -201,9 +202,14 @@ fun DashboardScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Button(
-                            onClick = { onNavigate("os_library") },
+                            onClick = { onNavigate("auto_setup") },
                             colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue)
                         ) {
+                            Icon(Icons.Outlined.AutoFixHigh, null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Auto Setup")
+                        }
+                        OutlinedButton(onClick = { onNavigate("os_library") }) {
                             Icon(Icons.Outlined.CloudDownload, null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
                             Text("OS Library")
@@ -265,10 +271,10 @@ fun DashboardScreen(
                     )
                 }
                 OutlinedButton(
-                    onClick = { if (localServerStatus.authorized) onNavigate("os_library") else viewModel.setShowWizard(true) },
+                    onClick = { onNavigate(if (localServerStatus.authorized) "os_library" else "auto_setup") },
                     modifier = Modifier.height(48.dp)
                 ) {
-                    Text(if (localServerStatus.authorized) "New VM" else "Initialize")
+                    Text(if (localServerStatus.authorized) "New VM" else "Auto Setup")
                 }
             }
         }

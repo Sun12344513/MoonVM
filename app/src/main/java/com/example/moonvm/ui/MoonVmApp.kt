@@ -26,6 +26,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Album
 import androidx.compose.material.icons.outlined.Article
+import androidx.compose.material.icons.outlined.AutoFixHigh
 import androidx.compose.material.icons.outlined.AutoMode
 import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.Computer
@@ -78,6 +79,7 @@ import androidx.credentials.CredentialManager
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.moonvm.auth.signOut
 import com.example.moonvm.model.UiState
+import com.example.moonvm.ui.screens.AutoSetupScreen
 import com.example.moonvm.ui.screens.AutomationCenterScreen
 import com.example.moonvm.ui.screens.DashboardScreen
 import com.example.moonvm.ui.screens.DiagnosticsScreen
@@ -116,6 +118,7 @@ data class NavDest(
 
 val MOONVM_DESTINATIONS = listOf(
     NavDest("dashboard", "Dashboard", Icons.Outlined.Dashboard, primary = true),
+    NavDest("auto_setup", "Auto Setup", Icons.Outlined.AutoFixHigh),
     NavDest("vms", "Virtual Machines", Icons.Outlined.Computer, primary = true),
     NavDest("os_library", "OS Library", Icons.Outlined.CloudDownload),
     NavDest("desktop", "Remote Display", Icons.Outlined.DesktopWindows, primary = true),
@@ -387,6 +390,7 @@ fun MoonVmWorkstation(
                     Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
                         when (currentRoute) {
                             "dashboard" -> DashboardScreen(viewModel) { currentRoute = it }
+                            "auto_setup" -> AutoSetupScreen(viewModel) { currentRoute = it }
                             "os_library" -> OsLibraryScreen(viewModel) { currentRoute = it }
                             "vms" -> VmManagerScreen(
                                 viewModel = viewModel,
@@ -404,7 +408,8 @@ fun MoonVmWorkstation(
                                 onOpenDetails = { vm ->
                                     viewModel.openVmDetails(vm.id)
                                     currentRoute = "vm_details"
-                                }
+                                },
+                                onOpenAutoSetup = { currentRoute = "auto_setup" }
                             )
                             "vm_details" -> VmDetailsScreen(
                                 viewModel = viewModel,

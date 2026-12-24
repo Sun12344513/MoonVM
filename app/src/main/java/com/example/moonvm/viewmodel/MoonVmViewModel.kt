@@ -9,6 +9,8 @@ import androidx.lifecycle.viewModelScope
 import com.example.moonvm.automation.AutomationEngine
 import com.example.moonvm.automation.AutomationTask
 import com.example.moonvm.automation.AutomationTaskType
+import com.example.moonvm.automation.AutoSetupUiState
+import com.example.moonvm.automation.TermuxAutoSetupRunner
 import com.example.moonvm.data.MoonVmRepository
 import com.example.moonvm.error.AppErrorRecord
 import com.example.moonvm.error.ErrorManager
@@ -52,6 +54,7 @@ import com.example.moonvm.vnc.VncConnectionState
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -80,6 +83,8 @@ class MoonVmViewModel(
     val rfbClient = RfbClient()
     val automationEngine = AutomationEngine()
     val errorManager = ErrorManager()
+    val autoSetupRunner = TermuxAutoSetupRunner(appContext, sshManager)
+    private var autoSetupJob: Job? = null
     val localApi = LocalAutomationClient().apply {
         baseUrl = vault.getSecret("local_api_url")?.takeIf { it.isNotBlank() } ?: "http://127.0.0.1:7788"
         apiToken = vault.getSecret("local_api_token").orEmpty()
@@ -102,6 +107,7 @@ class MoonVmViewModel(
     val vncFrameVersion: StateFlow<Long> = rfbClient.frameVersion
     val vncClipboard: StateFlow<String?> = rfbClient.clipboardText
     val automationTasks: StateFlow<List<AutomationTask>> = automationEngine.tasks
+    val autoSetupState: StateFlow<AutoSetupUiState> = autoSetupRunner.state
     val errorRecords: StateFlow<List<AppErrorRecord>> = errorManager.errors
     val localServerStatus: StateFlow<LocalServerStatus> = localApi.status
     val localSystemInfo: StateFlow<LocalSystemInfo?> = localApi.systemInfo
@@ -1363,7 +1369,177 @@ class MoonVmViewModel(
         }
     }
 
+    // --- Termux Auto Setup (Real SSH + SFTP Automation) ---
+    fun clearAutoSetupLogs() = autoSetupRunner.clearOutput()
+
+    fun cancelAutoSetup() {
+        autoSetupJob?.cancel()
+        autoSetupJob = null
+        notify("Auto Setup cancelled")
+    }
+
+    private fun requireTermuxSsh(host: HostProfile): SshConnectionConfig? {
+        val cfg = buildSshConfigForHost(host)
+        if (cfg == null) {
+            val msg = "Missing SSH credentials for '${host.name}'. Edit the host on Dashboard and enter password/key first."
+            errorManager.recordClassified("Auto Setup", "Missing SSH Credentials", msg)
+            notify(msg)
+        }
+        return cfg
+    }
+
+    fun runAutoSetupPackages(host: HostProfile) {
+        val cfg = requireTermuxSsh(host) ?: return
+        autoSetupJob?.cancel()
+        autoSetupJob = viewModelScope.launch {
+            autoSetupRunner.installPackages(cfg)
+                .onSuccess { notify("Termux packages & folders ready") }
+                .onFailure { notify("Package setup failed: ${it.message?.take(140)}") }
+        }
+    }
+
+    fun runAutoDeployScripts(host: HostProfile) {
+        val cfg = requireTermuxSsh(host) ?: return
+        autoSetupJob?.cancel()
+        autoSetupJob = viewModelScope.launch {
+            autoSetupRunner.deployScriptsAndServer(cfg)
+                .onSuccess { notify("Deployed moonvm-server.mjs & Termux scripts") }
+                .onFailure { notify("Script deploy failed: ${it.message?.take(140)}") }
+        }
+    }
+
+    fun runAutoStartServer(host: HostProfile) {
+        val cfg = requireTermuxSsh(host) ?: return
+        autoSetupJob?.cancel()
+        autoSetupJob = viewModelScope.launch {
+            autoSetupRunner.startServerAndReadToken(cfg)
+                .onSuccess { token ->
+                    saveLocalApiConfig("http://127.0.0.1:7788", token)
+                    notify("Automation Server ONLINE & token connected automatically")
+                }
+                .onFailure { notify("Server start failed: ${it.message?.take(140)}") }
+        }
+    }
+
+    fun runAutoStopServer(host: HostProfile) {
+        val cfg = requireTermuxSsh(host) ?: return
+        autoSetupJob?.cancel()
+        autoSetupJob = viewModelScope.launch {
+            autoSetupRunner.stopServer(cfg)
+                .onSuccess {
+                    checkLocalServer()
+                    notify("Automation Server stopped")
+                }
+                .onFailure { notify("Stop failed: ${it.message?.take(140)}") }
+        }
+    }
+
+    fun runAutoProvisionOs(
+        host: HostProfile,
+        entry: OsCatalogEntry,
+        vmName: String,
+        cpuCores: Int,
+        ramMb: Int,
+        diskGb: Int
+    ) {
+        val cfg = requireTermuxSsh(host) ?: return
+        autoSetupJob?.cancel()
+        autoSetupJob = viewModelScope.launch {
+            autoSetupRunner.downloadOsAndCreateDisk(cfg, entry, diskGb, vmName)
+                .onSuccess { (diskPath, isoPath) ->
+                    saveOrUpdateProvisionedVm(host, entry, vmName, cpuCores, ramMb, diskPath, isoPath)
+                }
+                .onFailure { notify("OS setup failed: ${it.message?.take(140)}") }
+        }
+    }
+
+    fun runFullAutoSetup(
+        host: HostProfile,
+        entry: OsCatalogEntry,
+        vmName: String,
+        cpuCores: Int,
+        ramMb: Int,
+        diskGb: Int
+    ) {
+        val cfg = requireTermuxSsh(host) ?: return
+        autoSetupJob?.cancel()
+        autoSetupJob = viewModelScope.launch {
+            if (autoSetupRunner.installPackages(cfg).isFailure) {
+                notify("Auto Setup stopped at Step 1 (Packages)")
+                return@launch
+            }
+            if (autoSetupRunner.deployScriptsAndServer(cfg).isFailure) {
+                notify("Auto Setup stopped at Step 2 (Scripts & Server)")
+                return@launch
+            }
+            val tokenRes = autoSetupRunner.startServerAndReadToken(cfg)
+            if (tokenRes.isFailure) {
+                notify("Auto Setup stopped at Step 3 (Start Server)")
+                return@launch
+            }
+            saveLocalApiConfig("http://127.0.0.1:7788", tokenRes.getOrThrow())
+            val osRes = autoSetupRunner.downloadOsAndCreateDisk(cfg, entry, diskGb, vmName)
+            if (osRes.isFailure) {
+                notify("Auto Setup stopped at Step 4 (OS ISO & Disk)")
+                return@launch
+            }
+            val (diskPath, isoPath) = osRes.getOrThrow()
+            saveOrUpdateProvisionedVm(host, entry, vmName, cpuCores, ramMb, diskPath, isoPath)
+            notify("Full Auto Setup complete! '${vmName.ifBlank { entry.name }}' is ready to Start.")
+        }
+    }
+
+    private fun saveOrUpdateProvisionedVm(
+        host: HostProfile,
+        entry: OsCatalogEntry,
+        vmName: String,
+        cpuCores: Int,
+        ramMb: Int,
+        diskPath: String,
+        isoPath: String
+    ) {
+        val cleanName = vmName.trim().ifBlank { entry.name }
+        val existingVms = (vmsState.value as? UiState.Success)?.data ?: emptyList()
+        val match = existingVms.firstOrNull { it.hostId == host.id && it.name.equals(cleanName, ignoreCase = true) }
+        val vm = VmConfig(
+            id = match?.id.orEmpty(),
+            hostId = host.id,
+            name = cleanName,
+            osPreset = entry.name,
+            architecture = entry.architecture,
+            cpuCores = cpuCores.toLong().coerceIn(1L, 16L),
+            ramMb = ramMb.toLong().coerceIn(256L, 16384L),
+            diskPath = diskPath,
+            diskFormat = DiskFormat.QCOW2.name,
+            isoPath = isoPath,
+            bootOrder = "dc",
+            firmware = entry.firmware,
+            networkMode = match?.networkMode ?: "USER",
+            portForwards = match?.portForwards ?: "2222:22",
+            displayAdapter = if (entry.architecture == "aarch64") "virtio-gpu-pci" else "virtio-vga",
+            vncPort = match?.vncPort ?: 5900L,
+            qmpPort = match?.qmpPort ?: 4444L,
+            headless = false,
+            lowMemoryMode = ramMb <= 1024,
+            usbTablet = true,
+            status = VmStatus.STOPPED.name
+        )
+        saveVm(vm, existingId = match?.id)
+        addLog(LogCategory.SETUP, LogLevel.INFO, "Auto-configured VM '$cleanName' ($diskPath + $isoPath)")
+    }
+
+    fun runAutoCustomCommand(host: HostProfile, command: String) {
+        val cfg = requireTermuxSsh(host) ?: return
+        autoSetupJob?.cancel()
+        autoSetupJob = viewModelScope.launch {
+            autoSetupRunner.runCustomCommand(cfg, command)
+                .onSuccess { notify("Termux command finished (exit 0)") }
+                .onFailure { notify("Command failed: ${it.message?.take(140)}") }
+        }
+    }
+
     override fun onCleared() {
+        autoSetupJob?.cancel()
         localApi.close()
         sshManager.closeAll()
         rfbClient.disconnect()
