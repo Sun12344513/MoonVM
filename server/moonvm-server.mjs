@@ -542,7 +542,11 @@ function buildQemuArgs(vm) {
     const displayNum = Math.max(0, Number(vm.vncPort) - 5900);
     args.push('-vnc', `127.0.0.1:${displayNum}`);
     args.push('-device', isArm ? 'virtio-gpu-pci' : 'virtio-vga');
-    args.push('-usb', '-device', 'usb-tablet');
+    if (isArm) {
+      args.push('-device', 'qemu-xhci', '-device', 'usb-kbd', '-device', 'usb-tablet');
+    } else {
+      args.push('-usb', '-device', 'usb-kbd', '-device', 'usb-tablet');
+    }
   }
 
   args.push('-qmp', `tcp:127.0.0.1:${Number(vm.qmpPort)},server,nowait`);

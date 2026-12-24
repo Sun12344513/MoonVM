@@ -7,6 +7,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -59,6 +61,9 @@ class RfbClient {
     private var socket: Socket? = null
     private var output: DataOutputStream? = null
     private var readerJob: Job? = null
+    private var writerJob: Job? = null
+    private var writeChannel: Channel<suspend () -> Unit>? = null
+    private var logCallback: ((String) -> Unit)? = null
     private val writeLock = Any()
 
     fun connect(
@@ -69,6 +74,7 @@ class RfbClient {
         onLog: (String) -> Unit = {}
     ) {
         disconnect()
+        logCallback = onLog
         _state.value = VncConnectionState.Connecting("$host:$port")
         readerJob = scope.launch(Dispatchers.IO) {
             try {
@@ -190,6 +196,20 @@ class RfbClient {
                     out.flush()
                 }
 
+                val ch = Channel<suspend () -> Unit>(Channel.UNLIMITED)
+                writeChannel = ch
+                writerJob = scope.launch(Dispatchers.IO) {
+                    for (op in ch) {
+                        try {
+                            op()
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            onLog("VNC input write error: ${e.localizedMessage ?: "broken pipe"}")
+                        }
+                    }
+                }
+
                 _state.value = VncConnectionState.Connected(desktopName, width, height, host, port)
                 onLog("Connected to $desktopName (${width}x${height})")
 
@@ -237,7 +257,9 @@ class RfbClient {
                                             val safeW = rw.coerceAtMost(bmp.width - rx).coerceAtLeast(0)
                                             if (rx >= 0 && safeW > 0) {
                                                 synchronized(bmp) {
-                                                    bmp.setPixels(rowBuf, 0, rw, rx, destY, safeW, 1)
+                                                    if (!bmp.isRecycled) {
+                                                        bmp.setPixels(rowBuf, 0, rw, rx, destY, safeW, 1)
+                                                    }
                                                 }
                                             }
                                         }
@@ -307,9 +329,7 @@ class RfbClient {
     }
 
     private fun allocateFramebuffer(width: Int, height: Int) {
-        val old = framebuffer
         framebuffer = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        old?.recycle()
     }
 
     private suspend fun requestFramebufferUpdate(incremental: Boolean, width: Int, height: Int) =
@@ -326,81 +346,95 @@ class RfbClient {
             }
         }
 
+    fun requestFullRefresh() {
+        val ch = writeChannel ?: return
+        ch.trySend {
+            val bmp = framebuffer ?: return@trySend
+            requestFramebufferUpdate(incremental = false, width = bmp.width, height = bmp.height)
+        }
+    }
+
+    private fun writeKeyPacket(out: DataOutputStream, keySym: Int, down: Boolean) {
+        synchronized(writeLock) {
+            out.writeByte(4)
+            out.writeByte(if (down) 1 else 0)
+            out.writeShort(0)
+            out.writeInt(keySym)
+            out.flush()
+        }
+    }
+
     fun sendPointerEvent(scope: CoroutineScope, x: Int, y: Int, buttonMask: Int) {
-        scope.launch(Dispatchers.IO) {
-            try {
-                val out = output ?: return@launch
-                val bmp = framebuffer ?: return@launch
-                synchronized(writeLock) {
-                    out.writeByte(5)
-                    out.writeByte(buttonMask and 0xFF)
-                    out.writeShort(x.coerceIn(0, bmp.width - 1))
-                    out.writeShort(y.coerceIn(0, bmp.height - 1))
-                    out.flush()
-                }
-            } catch (_: Exception) { }
+        val ch = writeChannel ?: return
+        ch.trySend {
+            val out = output ?: return@trySend
+            val bmp = framebuffer ?: return@trySend
+            synchronized(writeLock) {
+                out.writeByte(5)
+                out.writeByte(buttonMask and 0xFF)
+                out.writeShort(x.coerceIn(0, bmp.width - 1))
+                out.writeShort(y.coerceIn(0, bmp.height - 1))
+                out.flush()
+            }
         }
     }
 
     fun sendKey(scope: CoroutineScope, keySym: Int, down: Boolean) {
-        scope.launch(Dispatchers.IO) {
-            try {
-                val out = output ?: return@launch
-                synchronized(writeLock) {
-                    out.writeByte(4)
-                    out.writeByte(if (down) 1 else 0)
-                    out.writeShort(0)
-                    out.writeInt(keySym)
-                    out.flush()
-                }
-            } catch (_: Exception) { }
+        val ch = writeChannel ?: return
+        ch.trySend {
+            val out = output ?: return@trySend
+            writeKeyPacket(out, keySym, down)
         }
     }
 
     fun tapKey(scope: CoroutineScope, keySym: Int) {
-        sendKey(scope, keySym, true)
-        sendKey(scope, keySym, false)
+        val ch = writeChannel ?: return
+        ch.trySend {
+            val out = output ?: return@trySend
+            writeKeyPacket(out, keySym, true)
+            delay(30)
+            writeKeyPacket(out, keySym, false)
+        }
     }
 
     fun sendKeyCombo(scope: CoroutineScope, modifiers: List<Int>, keySym: Int) {
-        scope.launch(Dispatchers.IO) {
-            try {
-                val out = output ?: return@launch
-                synchronized(writeLock) {
-                    modifiers.forEach { mod ->
-                        out.writeByte(4); out.writeByte(1); out.writeShort(0); out.writeInt(mod)
-                    }
-                    out.writeByte(4); out.writeByte(1); out.writeShort(0); out.writeInt(keySym)
-                    out.writeByte(4); out.writeByte(0); out.writeShort(0); out.writeInt(keySym)
-                    modifiers.asReversed().forEach { mod ->
-                        out.writeByte(4); out.writeByte(0); out.writeShort(0); out.writeInt(mod)
-                    }
-                    out.flush()
-                }
-            } catch (_: Exception) { }
+        val ch = writeChannel ?: return
+        ch.trySend {
+            val out = output ?: return@trySend
+            modifiers.forEach { mod -> writeKeyPacket(out, mod, true) }
+            delay(15)
+            writeKeyPacket(out, keySym, true)
+            delay(30)
+            writeKeyPacket(out, keySym, false)
+            delay(15)
+            modifiers.asReversed().forEach { mod -> writeKeyPacket(out, mod, false) }
         }
     }
 
     fun sendClipboard(scope: CoroutineScope, text: String) {
-        scope.launch(Dispatchers.IO) {
-            try {
-                val out = output ?: return@launch
-                val bytes = text.toByteArray(StandardCharsets.ISO_8859_1)
-                synchronized(writeLock) {
-                    out.writeByte(6)
-                    out.writeByte(0); out.writeByte(0); out.writeByte(0)
-                    out.writeInt(bytes.size)
-                    out.write(bytes)
-                    out.flush()
-                }
-            } catch (_: Exception) { }
+        val ch = writeChannel ?: return
+        ch.trySend {
+            val out = output ?: return@trySend
+            val bytes = text.toByteArray(StandardCharsets.ISO_8859_1)
+            synchronized(writeLock) {
+                out.writeByte(6)
+                out.writeByte(0); out.writeByte(0); out.writeByte(0)
+                out.writeInt(bytes.size)
+                out.write(bytes)
+                out.flush()
+            }
         }
     }
 
     fun disconnect() {
+        writeChannel?.close()
+        writeChannel = null
+        writerJob?.cancel()
+        writerJob = null
         readerJob?.cancel()
         readerJob = null
         closeSocketQuietly()
+        logCallback = null
         if (_state.value !is VncConnectionState.Disconnected) {
             _state.value = VncConnectionState.Disconnected
         }

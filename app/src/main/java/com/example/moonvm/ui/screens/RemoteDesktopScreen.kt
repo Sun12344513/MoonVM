@@ -68,6 +68,11 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
@@ -299,6 +304,27 @@ fun RemoteDesktopScreen(
                     .size(1.dp)
                     .alpha(0.01f)
                     .focusRequester(localKbFocusRequester)
+                    .onPreviewKeyEvent { ev ->
+                        if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                        val sym = when (ev.key) {
+                            Key.DirectionUp -> X11KeySyms.UP
+                            Key.DirectionDown -> X11KeySyms.DOWN
+                            Key.DirectionLeft -> X11KeySyms.LEFT
+                            Key.DirectionRight -> X11KeySyms.RIGHT
+                            Key.Enter, Key.NumPadEnter -> X11KeySyms.RETURN
+                            Key.Backspace -> X11KeySyms.BACKSPACE
+                            Key.Delete -> X11KeySyms.DELETE
+                            Key.Escape -> X11KeySyms.ESCAPE
+                            Key.Tab -> X11KeySyms.TAB
+                            Key.MoveHome -> X11KeySyms.HOME
+                            Key.MoveEnd -> X11KeySyms.END
+                            Key.PageUp -> X11KeySyms.PAGE_UP
+                            Key.PageDown -> X11KeySyms.PAGE_DOWN
+                            else -> return@onPreviewKeyEvent false
+                        }
+                        sendKeySymWithSticky(sym)
+                        true
+                    }
                     .testTag("vnc_local_kb_hidden_input")
             )
         }
@@ -393,8 +419,13 @@ fun RemoteDesktopScreen(
                         .testTag("vnc_framebuffer_canvas")
                         .pointerInput(conn.width, conn.height, scaling, zoom, panOffset) {
                             detectTransformGestures { _, pan, zoomChange, _ ->
-                                zoom = (zoom * zoomChange).coerceIn(0.6f, 6f)
-                                panOffset += pan
+                                val nextZoom = (zoom * zoomChange).coerceIn(0.6f, 6f)
+                                zoom = nextZoom
+                                panOffset = if (nextZoom <= 1.02f && scaling == VncScaling.FIT) {
+                                    Offset.Zero
+                                } else {
+                                    panOffset + pan
+                                }
                             }
                         }
                         .pointerInput(conn.width, conn.height, rightClickMode, scaling, zoom, panOffset) {
@@ -520,6 +551,17 @@ fun RemoteDesktopScreen(
                                         onClick = { onFullscreenChange(false) },
                                         modifier = Modifier.testTag("vnc_fullscreen_exit")
                                     )
+                                    IconButton(
+                                        onClick = { viewModel.rfbClient.requestFullRefresh() },
+                                        modifier = Modifier.testTag("vnc_fs_refresh")
+                                    ) {
+                                        Icon(
+                                            Icons.Outlined.Refresh,
+                                            contentDescription = "Refresh remote frame",
+                                            tint = LuminousCyan,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
                                     IconButton(onClick = { showFullscreenBar = false }) {
                                         Icon(
                                             Icons.Outlined.ExpandLess,

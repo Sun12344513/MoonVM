@@ -174,11 +174,15 @@ abstract class BaseQemuAdapter : EnvironmentAdapter {
             val vncDisplay = (vm.vncPort.toInt() - 5900).coerceAtLeast(0)
             args += listOf("-vnc", "127.0.0.1:$vncDisplay")
             args += listOf("-device", vm.displayAdapter.ifBlank { recommendedDisplayAdapter(arch) })
-            if (vm.usbTablet) {
-                if (isArm) {
-                    args += listOf("-device", "qemu-xhci", "-device", "usb-tablet")
-                } else {
-                    args += listOf("-usb", "-device", "usb-tablet")
+            if (isArm) {
+                args += listOf("-device", "qemu-xhci", "-device", "usb-kbd")
+                if (vm.usbTablet) {
+                    args += listOf("-device", "usb-tablet")
+                }
+            } else {
+                args += listOf("-usb", "-device", "usb-kbd")
+                if (vm.usbTablet) {
+                    args += listOf("-device", "usb-tablet")
                 }
             }
         }
