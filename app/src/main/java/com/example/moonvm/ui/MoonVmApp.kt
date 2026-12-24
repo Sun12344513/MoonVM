@@ -1,5 +1,8 @@
 package com.example.moonvm.ui
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -63,6 +66,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -74,7 +78,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.credentials.CredentialManager
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.moonvm.auth.signOut
@@ -158,12 +166,39 @@ fun MoonVmWorkstation(
     var currentRoute by remember { mutableStateOf("dashboard") }
     var desktopPrefillHost by remember { mutableStateOf<String?>(null) }
     var desktopPrefillPort by remember { mutableStateOf<Int?>(null) }
+    var isDesktopFullscreen by remember { mutableStateOf(false) }
     var showSearchBar by remember { mutableStateOf(false) }
 
     val localServerStatus by viewModel.localServerStatus.collectAsStateWithLifecycle()
+    val inFullscreenDesktop = isDesktopFullscreen && currentRoute == "desktop"
+    val view = LocalView.current
 
     LaunchedEffect(Unit) {
         viewModel.checkLocalServer()
+    }
+
+    LaunchedEffect(currentRoute) {
+        if (currentRoute != "desktop" && isDesktopFullscreen) {
+            isDesktopFullscreen = false
+        }
+    }
+
+    DisposableEffect(inFullscreenDesktop, view) {
+        val window = context.findActivity()?.window
+        if (window != null) {
+            val controller = WindowCompat.getInsetsController(window, view)
+            if (inFullscreenDesktop) {
+                controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller.hide(WindowInsetsCompat.Type.systemBars())
+            } else {
+                controller.show(WindowInsetsCompat.Type.systemBars())
+            }
+        }
+        onDispose {
+            if (inFullscreenDesktop && window != null) {
+                WindowCompat.getInsetsController(window, view).show(WindowInsetsCompat.Type.systemBars())
+            }
+        }
     }
 
     LaunchedEffect(toast) {
@@ -177,7 +212,7 @@ fun MoonVmWorkstation(
     var useLegacyWizard by remember { mutableStateOf(false) }
     val needsWizard = showWizardOverride || (prefsState is UiState.Success && prefs?.setupCompleted != true && hosts.isEmpty())
 
-    if (currentRoute != "dashboard" && !needsWizard) {
+    if (currentRoute != "dashboard" && !needsWizard && !inFullscreenDesktop) {
         BackHandler { currentRoute = "dashboard" }
     }
 
@@ -227,6 +262,7 @@ fun MoonVmWorkstation(
 
         ModalNavigationDrawer(
             drawerState = drawerState,
+            gesturesEnabled = !inFullscreenDesktop,
             drawerContent = {
                 ModalDrawerSheet(
                     drawerContainerColor = SlateSurface,
@@ -267,81 +303,84 @@ fun MoonVmWorkstation(
             }
         ) {
             Scaffold(
-                containerColor = ObsidianCanvas,
+                containerColor = if (inFullscreenDesktop) Color.Black else ObsidianCanvas,
                 snackbarHost = { SnackbarHost(snackbarHostState) },
+                contentWindowInsets = if (inFullscreenDesktop) WindowInsets(0, 0, 0, 0) else WindowInsets.statusBars,
                 topBar = {
-                    Surface(
-                        color = SlateSurface.copy(alpha = 0.96f),
-                        border = BorderStroke(0.dp, Color.Transparent),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.windowInsetsPadding(WindowInsets.statusBars)) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(56.dp)
-                                    .padding(horizontal = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    if (!isExpanded) {
-                                        IconButton(onClick = { scope.launch { drawerState.open() } }) {
-                                            Icon(Icons.Outlined.Menu, contentDescription = "Open navigation menu", tint = MaterialTheme.colorScheme.onBackground)
-                                        }
-                                    } else {
-                                        Spacer(Modifier.width(12.dp))
-                                    }
-                                    Column {
-                                        Text(
-                                            text = MOONVM_DESTINATIONS.firstOrNull { it.route == currentRoute }?.label ?: "MoonVM",
-                                            style = MaterialTheme.typography.titleLarge,
-                                            color = MaterialTheme.colorScheme.onBackground
-                                        )
-                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(6.dp)
-                                                    .background(
-                                                        if (localServerStatus.authorized) StatusRunning else TextMuted,
-                                                        RoundedCornerShape(50)
-                                                    )
-                                            )
-                                            Text(
-                                                text = if (localServerStatus.authorized) "Local API online • ${hosts.size} host(s)"
-                                                else "Local API offline • ${hosts.size} host(s)",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = TextSecondary
-                                            )
-                                        }
-                                    }
-                                }
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    IconButton(onClick = { showSearchBar = !showSearchBar }) {
-                                        Icon(Icons.Outlined.Search, contentDescription = "Toggle search", tint = LuminousCyan)
-                                    }
-                                    IconButton(onClick = { currentRoute = "settings" }) {
-                                        Icon(Icons.Outlined.Settings, contentDescription = "Settings", tint = TextSecondary)
-                                    }
-                                }
-                            }
-                            if (showSearchBar) {
-                                OutlinedTextField(
-                                    value = globalSearch,
-                                    onValueChange = { viewModel.setGlobalSearch(it) },
-                                    placeholder = { Text("Search VMs, hosts, ISOs...") },
-                                    singleLine = true,
+                    if (!inFullscreenDesktop) {
+                        Surface(
+                            color = SlateSurface.copy(alpha = 0.96f),
+                            border = BorderStroke(0.dp, Color.Transparent),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.windowInsetsPadding(WindowInsets.statusBars)) {
+                                Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(horizontal = 12.dp, vertical = 6.dp)
-                                )
+                                        .height(56.dp)
+                                        .padding(horizontal = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        if (!isExpanded) {
+                                            IconButton(onClick = { scope.launch { drawerState.open() } }) {
+                                                Icon(Icons.Outlined.Menu, contentDescription = "Open navigation menu", tint = MaterialTheme.colorScheme.onBackground)
+                                            }
+                                        } else {
+                                            Spacer(Modifier.width(12.dp))
+                                        }
+                                        Column {
+                                            Text(
+                                                text = MOONVM_DESTINATIONS.firstOrNull { it.route == currentRoute }?.label ?: "MoonVM",
+                                                style = MaterialTheme.typography.titleLarge,
+                                                color = MaterialTheme.colorScheme.onBackground
+                                            )
+                                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(6.dp)
+                                                        .background(
+                                                            if (localServerStatus.authorized) StatusRunning else TextMuted,
+                                                            RoundedCornerShape(50)
+                                                        )
+                                                )
+                                                Text(
+                                                    text = if (localServerStatus.authorized) "Local API online • ${hosts.size} host(s)"
+                                                    else "Local API offline • ${hosts.size} host(s)",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = TextSecondary
+                                                )
+                                            }
+                                        }
+                                    }
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        IconButton(onClick = { showSearchBar = !showSearchBar }) {
+                                            Icon(Icons.Outlined.Search, contentDescription = "Toggle search", tint = LuminousCyan)
+                                        }
+                                        IconButton(onClick = { currentRoute = "settings" }) {
+                                            Icon(Icons.Outlined.Settings, contentDescription = "Settings", tint = TextSecondary)
+                                        }
+                                    }
+                                }
+                                if (showSearchBar) {
+                                    OutlinedTextField(
+                                        value = globalSearch,
+                                        onValueChange = { viewModel.setGlobalSearch(it) },
+                                        placeholder = { Text("Search VMs, hosts, ISOs...") },
+                                        singleLine = true,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                                    )
+                                }
+                                HorizontalDivider(color = GlassBorder)
                             }
-                            HorizontalDivider(color = GlassBorder)
                         }
                     }
                 },
                 bottomBar = {
-                    if (!isExpanded) {
+                    if (!isExpanded && !inFullscreenDesktop) {
                         NavigationBar(
                             containerColor = SlateSurface,
                             windowInsets = WindowInsets.navigationBars
@@ -368,9 +407,9 @@ fun MoonVmWorkstation(
                 Row(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(innerPadding)
+                        .then(if (inFullscreenDesktop) Modifier else Modifier.padding(innerPadding))
                 ) {
-                    if (isExpanded) {
+                    if (isExpanded && !inFullscreenDesktop) {
                         NavigationRail(
                             containerColor = SlateSurface,
                             modifier = Modifier.fillMaxHeight().verticalScroll(rememberScrollState())
@@ -423,7 +462,13 @@ fun MoonVmWorkstation(
                                 },
                                 onOpenSsh = { currentRoute = "ssh" }
                             )
-                            "desktop" -> RemoteDesktopScreen(viewModel, desktopPrefillHost, desktopPrefillPort)
+                            "desktop" -> RemoteDesktopScreen(
+                                viewModel = viewModel,
+                                prefillHost = desktopPrefillHost,
+                                prefillPort = desktopPrefillPort,
+                                isFullscreen = inFullscreenDesktop,
+                                onFullscreenChange = { isDesktopFullscreen = it }
+                            )
                             "ssh" -> SshTerminalScreen(viewModel)
                             "files" -> FileManagerScreen(viewModel)
                             "storage" -> StorageScreen(viewModel)
@@ -448,4 +493,10 @@ fun MoonVmWorkstation(
             }
         }
     }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }

@@ -441,6 +441,7 @@ object X11KeySyms {
     const val BACKSPACE = 0xFF08
     const val TAB = 0xFF09
     const val RETURN = 0xFF0D
+    const val PAUSE = 0xFF13
     const val ESCAPE = 0xFF1B
     const val DELETE = 0xFFFF
     const val HOME = 0xFF50
@@ -451,10 +452,19 @@ object X11KeySyms {
     const val PAGE_UP = 0xFF55
     const val PAGE_DOWN = 0xFF56
     const val END = 0xFF57
+    const val PRINT = 0xFF61
+    const val INSERT = 0xFF63
+    const val MENU = 0xFF67
+    const val SPACE = 0x0020
     const val SHIFT_L = 0xFFE1
+    const val SHIFT_R = 0xFFE2
     const val CTRL_L = 0xFFE3
+    const val CTRL_R = 0xFFE4
+    const val CAPS_LOCK = 0xFFE5
     const val ALT_L = 0xFFE9
+    const val ALT_R = 0xFFEA
     const val SUPER_L = 0xFFEB
+    const val SUPER_R = 0xFFEC
     const val F1 = 0xFFBE
     fun fKey(num: Int): Int = F1 + (num.coerceIn(1, 12) - 1)
     fun fromChar(c: Char): Int = when (c) {
