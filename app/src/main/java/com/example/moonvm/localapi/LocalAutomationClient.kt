@@ -44,7 +44,12 @@ data class LocalSystemInfo(
     val diskFreeBytes: Long = 0L,
     val kvmAvailable: Boolean = false,
     val qemuAvailable: Boolean = false,
+    val qemuArm64: Boolean = false,
+    val qemuX86_64: Boolean = false,
+    val qemuImgAvailable: Boolean = false,
     val qemuVersion: String? = null,
+    val cloudInitIsoTool: String? = null,
+    val qemuDisplays: List<String> = emptyList(),
     val totalVms: Int = 0,
     val runningVms: Int = 0,
     val storageRoot: String = "~/MoonVM",
@@ -54,13 +59,18 @@ data class LocalSystemInfo(
 data class LocalVmRecord(
     val id: String,
     val name: String,
+    val osId: String? = null,
     val osPreset: String,
     val architecture: String,
     val cpuCores: Int,
     val ramMb: Int,
     val diskGb: Int,
     val diskPath: String,
+    val overlayBackingFile: String? = null,
     val isoPath: String?,
+    val seedIsoPath: String? = null,
+    val desktopPreset: Boolean = false,
+    val desktopStatus: String? = null,
     val vncPort: Int,
     val qmpPort: Int,
     val sshForwardPort: Int,
@@ -196,6 +206,8 @@ class LocalAutomationClient {
                         path = d.optString("path").takeIf { it.isNotBlank() && it != "null" }
                     )
                 }
+                val displaysArr = json.optJSONArray("qemuDisplays") ?: JSONArray()
+                val displays = (0 until displaysArr.length()).mapNotNull { displaysArr.optString(it).takeIf(String::isNotBlank) }
                 val info = LocalSystemInfo(
                     platform = json.optString("platform", "N/A"),
                     isTermux = json.optBoolean("isTermux", false),
@@ -208,7 +220,12 @@ class LocalAutomationClient {
                     diskFreeBytes = json.optLong("diskFreeBytes", 0L),
                     kvmAvailable = json.optBoolean("kvmAvailable", false),
                     qemuAvailable = json.optBoolean("qemuAvailable", false),
+                    qemuArm64 = json.optBoolean("qemuArm64", false),
+                    qemuX86_64 = json.optBoolean("qemuX86_64", false),
+                    qemuImgAvailable = json.optBoolean("qemuImgAvailable", false),
                     qemuVersion = json.optString("qemuVersion").takeIf { it.isNotBlank() && it != "null" },
+                    cloudInitIsoTool = json.optString("cloudInitIsoTool").takeIf { it.isNotBlank() && it != "null" },
+                    qemuDisplays = displays,
                     totalVms = json.optInt("totalVms", 0),
                     runningVms = json.optInt("runningVms", 0),
                     storageRoot = json.optString("storageRoot", "~/MoonVM"),
@@ -315,11 +332,17 @@ class LocalAutomationClient {
         headless: Boolean = false,
         autoStart: Boolean = true,
         existingDiskPath: String? = null,
-        cloudInitSeed: Boolean = false
+        cloudInitSeed: Boolean = false,
+        osId: String? = null,
+        useOverlay: Boolean = false,
+        desktopSetup: Boolean = false,
+        cloudInitUser: String? = null,
+        cloudInitPass: String? = null
     ): Result<LocalVmRecord> = postAction(
         "/api/vms/create",
         JSONObject()
             .put("name", name)
+            .put("osId", osId ?: JSONObject.NULL)
             .put("osPreset", osPreset)
             .put("architecture", architecture)
             .put("cpuCores", cpuCores)
@@ -327,11 +350,28 @@ class LocalAutomationClient {
             .put("diskGb", diskGb)
             .put("isoPath", isoPath ?: JSONObject.NULL)
             .put("existingDiskPath", existingDiskPath ?: JSONObject.NULL)
+            .put("useOverlay", useOverlay)
+            .put("desktopSetup", desktopSetup)
             .put("cloudInitSeed", cloudInitSeed)
+            .put("cloudInitUser", cloudInitUser ?: JSONObject.NULL)
+            .put("cloudInitPass", cloudInitPass ?: JSONObject.NULL)
             .put("firmware", firmware)
             .put("headless", headless)
             .put("autoStart", autoStart)
     ).map { parseVm(it.getJSONObject("vm")) }
+
+    suspend fun resizeVmDisk(vmId: String, newDiskGb: Int): Result<LocalVmRecord> =
+        postAction("/api/vms/resize-disk", JSONObject().put("id", vmId).put("diskGb", newDiskGb))
+            .map { parseVm(it.getJSONObject("vm")) }
+
+    suspend fun verifyImageChecksum(path: String, filename: String, checksumIndexUrl: String): Result<Boolean> =
+        postAction(
+            "/api/images/verify-checksum",
+            JSONObject()
+                .put("path", path)
+                .put("filename", filename)
+                .put("checksumIndexUrl", checksumIndexUrl)
+        ).map { it.optBoolean("ok", false) }
 
     suspend fun vmLifecycle(endpoint: String, vmId: String, force: Boolean = false, deleteDisk: Boolean = false): Result<JSONObject> =
         postAction(
@@ -517,13 +557,18 @@ class LocalAutomationClient {
     private fun parseVm(o: JSONObject): LocalVmRecord = LocalVmRecord(
         id = o.optString("id"),
         name = o.optString("name"),
+        osId = o.optString("osId").takeIf { it.isNotBlank() && it != "null" },
         osPreset = o.optString("osPreset"),
         architecture = o.optString("architecture"),
         cpuCores = o.optInt("cpuCores", 2),
         ramMb = o.optInt("ramMb", 1024),
         diskGb = o.optInt("diskGb", 16),
         diskPath = o.optString("diskPath"),
+        overlayBackingFile = o.optString("overlayBackingFile").takeIf { it.isNotBlank() && it != "null" },
         isoPath = o.optString("isoPath").takeIf { it.isNotBlank() && it != "null" },
+        seedIsoPath = o.optString("seedIsoPath").takeIf { it.isNotBlank() && it != "null" },
+        desktopPreset = o.optBoolean("desktopPreset", false),
+        desktopStatus = o.optString("desktopStatus").takeIf { it.isNotBlank() && it != "null" },
         vncPort = o.optInt("vncPort", 5900),
         qmpPort = o.optInt("qmpPort", 4444),
         sshForwardPort = o.optInt("sshForwardPort", 2222),

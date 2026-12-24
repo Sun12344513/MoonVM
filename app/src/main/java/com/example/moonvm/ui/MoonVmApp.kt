@@ -452,7 +452,8 @@ fun MoonVmWorkstation(
                                     viewModel.openVmDetails(vm.id)
                                     currentRoute = "vm_details"
                                 },
-                                onOpenAutoSetup = { currentRoute = "auto_setup" }
+                                onOpenAutoSetup = { currentRoute = "auto_setup" },
+                                onOpenSsh = { currentRoute = "ssh" }
                             )
                             "vm_details" -> VmDetailsScreen(
                                 viewModel = viewModel,

@@ -8,7 +8,7 @@ SERVER_JS="$MOONVM_ROOT/server/moonvm-server.mjs"
 PID_FILE="$LOG_DIR/automation-server.pid"
 TOKEN_FILE="$CONFIG_DIR/server.token"
 
-mkdir -p "$MOONVM_ROOT"/{VirtualDisks,ISOs,Snapshots,Backups,logs,config,server}
+mkdir -p "$MOONVM_ROOT"/{VirtualDisks/Debian12,ISOs,Snapshots,Backups,logs,config,server}
 
 AVAIL_MB="$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0)"
 echo "[MoonVM] Free RAM: ${AVAIL_MB} MB"

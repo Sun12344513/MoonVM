@@ -104,10 +104,10 @@ fun AutoSetupScreen(
     var selectedOs by remember {
         mutableStateOf(OsCatalog.defaultCloudImage())
     }
-    var vmName by remember { mutableStateOf("Debian 12 Cloud") }
+    var vmName by remember { mutableStateOf("Debian 12 Desktop") }
     var cpuCores by remember { mutableStateOf("2") }
-    var ramMb by remember { mutableStateOf("1024") }
-    var diskGb by remember { mutableStateOf("10") }
+    var ramMb by remember { mutableStateOf("2048") }
+    var diskGb by remember { mutableStateOf("16") }
     var customCmd by remember { mutableStateOf("ls -la ~/MoonVM/VirtualDisks ~/MoonVM/ISOs ~/MoonVM/scripts") }
 
     val logScroll = rememberScrollState()
@@ -140,7 +140,7 @@ fun AutoSetupScreen(
         // Target Status Card
         GlassCard(
             modifier = Modifier.fillMaxWidth(),
-            borderColor = if (hasSshCreds) LuminousCyan.copy(alpha = 0.45f) else StatusWarning.copy(alpha = 0.5f)
+            borderColor = if (serverStatus.authorized || hasSshCreds) LuminousCyan.copy(alpha = 0.45f) else StatusWarning.copy(alpha = 0.5f)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -149,16 +149,22 @@ fun AutoSetupScreen(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        activeHost?.let { "Target: ${it.name} (${it.address}:${it.sshPort})" }
-                            ?: "No Termux SSH host configured",
+                        when {
+                            activeHost != null -> "Target: ${activeHost.name} (${activeHost.address}:${activeHost.sshPort})"
+                            serverStatus.authorized -> "Local API Ready (No SSH host needed)"
+                            else -> "No Termux SSH host configured"
+                        },
                         style = MaterialTheme.typography.titleSmall
                     )
                     Text(
-                        if (hasSshCreds) "In-app SSH + SFTP automation ready • No Root • No ADB"
-                        else if (termuxEnv.runCommandPermissionGranted) "RUN_COMMAND intent ready • No Root • No ADB"
-                        else "Add Termux SSH credentials or grant RUN_COMMAND (No Root / No ADB)",
+                        when {
+                            hasSshCreds -> "SSH connected — API token syncs automatically • No Root • No ADB"
+                            serverStatus.authorized -> "Local Automation Server is ONLINE! You can create VMs in OS Library or tap Create VM directly."
+                            termuxEnv.runCommandPermissionGranted -> "RUN_COMMAND intent ready • No Root • No ADB"
+                            else -> "Connect Termux SSH (auto-syncs API token) or allow RUN_COMMAND."
+                        },
                         style = MaterialTheme.typography.bodySmall,
-                        color = if (hasSshCreds) LuminousCyan else StatusWarning
+                        color = if (hasSshCreds || serverStatus.authorized) LuminousCyan else StatusWarning
                     )
                 }
                 StatusPill(
@@ -182,13 +188,42 @@ fun AutoSetupScreen(
                     }
                 }
             }
-            if (!termuxEnv.runCommandPermissionGranted && termuxEnv.termuxInstalled) {
-                Spacer(Modifier.height(8.dp))
-                OutlinedButton(
-                    onClick = { permLauncher.launch(TermuxBridge.RUN_COMMAND_PERMISSION) },
-                    modifier = Modifier.height(48.dp)
-                ) {
-                    Text("Allow Termux RUN_COMMAND")
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (hasSshCreds) {
+                    OutlinedButton(
+                        onClick = { viewModel.syncTermuxTokenFromActiveHost() },
+                        modifier = Modifier.height(48.dp).testTag("auto_sync_token_ssh_button")
+                    ) {
+                        Text("Auto-Sync API Token via SSH")
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = { onNavigate("ssh") },
+                        modifier = Modifier.height(48.dp)
+                    ) {
+                        Text("Open SSH Terminal")
+                    }
+                }
+                if (serverStatus.authorized) {
+                    Button(
+                        onClick = { onNavigate("os_library") },
+                        colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue),
+                        modifier = Modifier.height(48.dp)
+                    ) {
+                        Text("Create VM (OS Library)")
+                    }
+                }
+                if (!termuxEnv.runCommandPermissionGranted && termuxEnv.termuxInstalled && !serverStatus.authorized) {
+                    OutlinedButton(
+                        onClick = { permLauncher.launch(TermuxBridge.RUN_COMMAND_PERMISSION) },
+                        modifier = Modifier.height(48.dp)
+                    ) {
+                        Text("Allow Termux RUN_COMMAND")
+                    }
                 }
             }
         }

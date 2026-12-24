@@ -33,6 +33,7 @@ import com.example.moonvm.localapi.TermuxEnvStatus
 import com.example.moonvm.localvm.InAppVm
 import com.example.moonvm.localvm.InAppVmStore
 import com.example.moonvm.service.MoonVmKeepAliveService
+import com.example.moonvm.model.AdapterType
 import com.example.moonvm.model.AuthMethod
 import com.example.moonvm.model.DiskFormat
 import com.example.moonvm.model.FileEntry
@@ -448,6 +449,12 @@ class MoonVmViewModel(
                 _selectedHostId.value = id
                 addLog(LogCategory.SYSTEM, LogLevel.INFO, "Saved host '${profile.name}' (secrets stored locally in Keystore)")
                 notify("Host saved")
+                val savedHost = profile.copy(id = id)
+                if (savedHost.adapterEnum() == AdapterType.TERMUX ||
+                    savedHost.address.trim().lowercase() in listOf("127.0.0.1", "localhost")
+                ) {
+                    syncTermuxTokenFromHost(savedHost, silentIfMissing = false)
+                }
                 onDone(id)
             }.onFailure { err ->
                 notify("Failed to save host: ${err.message}")
@@ -826,6 +833,22 @@ class MoonVmViewModel(
                 errorManager.recordClassified("SSH", "SSH Connection Failed ($label)", err)
             }
         )
+        if (host.trim().lowercase() in listOf("127.0.0.1", "localhost") &&
+            (!localServerStatus.value.authorized || localApi.apiToken.isBlank())
+        ) {
+            val tempHost = HostProfile(
+                id = "",
+                name = label,
+                address = host,
+                sshPort = port.toLong(),
+                username = username,
+                authMethod = authMethod.name,
+                adapter = AdapterType.TERMUX.name
+            )
+            viewModelScope.launch {
+                syncTermuxTokenFromHost(tempHost, overrideCfg = cfg, silentIfMissing = true)
+            }
+        }
         if (saveBookmark) {
             viewModelScope.launch {
                 val bm = SshBookmark(
@@ -1286,6 +1309,78 @@ class MoonVmViewModel(
         }
     }
 
+    /**
+     * Automatically reads ~/MoonVM/config/server.token over SSH (deploying the bundled server and
+     * starting it if missing or stopped) so the user never has to copy tokens manually.
+     */
+    fun syncTermuxTokenFromHost(
+        host: HostProfile,
+        overrideCfg: SshConnectionConfig? = null,
+        silentIfMissing: Boolean = false
+    ) {
+        val cfg = overrideCfg ?: buildSshConfigForHost(host) ?: run {
+            if (!silentIfMissing) notify("Add Termux SSH credentials first to auto-sync API token.")
+            return
+        }
+        viewModelScope.launch {
+            addLog(LogCategory.SETUP, LogLevel.INFO, "Auto-syncing MoonVM API token from Termux SSH (${host.address}:${host.sshPort})...")
+            val checkCmd = """
+                if [ -s "${'$'}HOME/MoonVM/config/server.token" ] && curl -fsS http://127.0.0.1:7788/api/health >/dev/null 2>&1; then
+                  echo "MOONVM_TOKEN=${'$'}(cat "${'$'}HOME/MoonVM/config/server.token")"
+                elif [ -f "${'$'}HOME/MoonVM/server/moonvm-server.mjs" ] && [ -f "${'$'}HOME/MoonVM/scripts/start-termux.sh" ]; then
+                  echo "MOONVM_NEED_START"
+                else
+                  echo "MOONVM_NEED_DEPLOY"
+                fi
+            """.trimIndent()
+            val probe = sshManager.execCommand(cfg, checkCmd).getOrNull().orEmpty()
+            val tokenLine = probe.lines().firstOrNull { it.startsWith("MOONVM_TOKEN=") }
+            val syncedToken = when {
+                tokenLine != null -> tokenLine.removePrefix("MOONVM_TOKEN=").trim()
+                probe.contains("MOONVM_NEED_START") -> {
+                    autoSetupRunner.startServerAndReadToken(cfg).getOrNull()
+                }
+                probe.contains("MOONVM_NEED_DEPLOY") -> {
+                    if (autoSetupRunner.deployScriptsAndServer(cfg).isSuccess) {
+                        autoSetupRunner.startServerAndReadToken(cfg).getOrNull()
+                    } else null
+                }
+                else -> null
+            }
+            if (!syncedToken.isNullOrBlank() && syncedToken.length >= 16) {
+                saveLocalApiConfig("http://127.0.0.1:7788", syncedToken)
+                addLog(LogCategory.SETUP, LogLevel.INFO, "Auto-synced Termux API token automatically (length ${syncedToken.length}).")
+                notify("API token synced automatically from Termux SSH!")
+            } else if (!silentIfMissing) {
+                addLog(LogCategory.SETUP, LogLevel.WARN, "Could not auto-sync Termux API token over SSH. Verify Termux sshd is running and nodejs-lts is installed.")
+                notify("Auto-sync failed — check Termux SSH or tap Run Full Auto Setup.")
+            }
+        }
+    }
+
+    fun syncTermuxTokenFromActiveHost() {
+        val hosts = (hostsState.value as? UiState.Success)?.data ?: emptyList()
+        val target = hosts.firstOrNull { it.id == _selectedHostId.value } ?: hosts.firstOrNull()
+        if (target == null) {
+            notify("Add a Termux SSH host first so MoonVM can sync the API token automatically.")
+            return
+        }
+        syncTermuxTokenFromHost(target, silentIfMissing = false)
+    }
+
+    fun resizeLocalVmDisk(vmId: String, newDiskGb: Int) {
+        viewModelScope.launch {
+            localApi.resizeVmDisk(vmId, newDiskGb)
+                .onSuccess { vm ->
+                    notify("Expanded '${vm.name}' disk to ${vm.diskGb} GB")
+                    localApi.refreshAll()
+                }
+                .onFailure { err ->
+                    notify("Disk resize failed: ${err.message}")
+                }
+        }
+    }
+
     fun dispatchTermuxBootstrap() {
         val res = TermuxBridge.dispatchTermuxBootstrap(appContext, TermuxBridge.ONE_LINE_BOOTSTRAP_CMD)
         res.onSuccess {
@@ -1338,17 +1433,86 @@ class MoonVmViewModel(
             }
             val allowCustom = !customUrl.isNullOrBlank()
             val isDiskImage = entry.imageFormat.lowercase() != "iso"
+            val isOverlay = entry.usesOverlayDisk && !entry.overlaySubdir.isNullOrBlank()
             val targetDir = if (isDiskImage) "disks" else "isos"
+            val archTag = if (entry.architecture.contains("x86") || entry.architecture.contains("amd64")) "amd64" else "arm64"
+            val baseFileName = if (isOverlay) "base-$archTag.qcow2" else entry.isoFilename
+            val safeDiskPath = if (isOverlay) {
+                "${sys.storageRoot.trimEnd('/')}/VirtualDisks/Debian12/$baseFileName"
+            } else {
+                "${sys.storageRoot.trimEnd('/')}/VirtualDisks/$baseFileName"
+            }
+
+            if (isDiskImage && isOverlay) {
+                val baseDir = "${sys.storageRoot.trimEnd('/')}/VirtualDisks/Debian12"
+                val alreadyExists = localApi.listApiFiles(baseDir).getOrNull()?.second?.any { file ->
+                    !file.isDirectory && file.name == baseFileName && file.sizeBytes > 10_000_000L
+                } ?: false
+                if (!alreadyExists) {
+                    notify("Downloading Debian 12 base QCOW2 image (first time only)...")
+                    val dlRes = localApi.startIsoDownload(
+                        url = url,
+                        filename = baseFileName,
+                        sha256 = entry.sha256,
+                        allowCustomHttps = allowCustom,
+                        targetDir = "debian12"
+                    )
+                    dlRes.onFailure { err ->
+                        errorManager.recordClassified("Image Download", "Download Failed", err.message ?: "Image download failed")
+                        notify("Image download failed: ${err.message}")
+                        return@launch
+                    }
+                    addLog(LogCategory.SETUP, LogLevel.INFO, "Queued Debian 12 base image download -> $safeDiskPath")
+                    notify("Downloading Debian 12 base QCOW2. Tap Create VM again once complete to create your overlay VM.")
+                    localApi.refreshAll()
+                    return@launch
+                }
+                if (!entry.checksumIndexUrl.isNullOrBlank()) {
+                    localApi.verifyImageChecksum(safeDiskPath, entry.isoFilename, entry.checksumIndexUrl)
+                        .onSuccess { ok ->
+                            addLog(LogCategory.SETUP, if (ok) LogLevel.INFO else LogLevel.WARN, "Checksum verify for ${entry.isoFilename}: ${if (ok) "VALID (SHA-512)" else "MISMATCH"}")
+                        }
+                }
+                val vmRes = localApi.createVm(
+                    name = vmName.trim().ifEmpty { entry.name },
+                    osId = entry.id,
+                    osPreset = entry.name,
+                    architecture = entry.architecture,
+                    cpuCores = cpuCores,
+                    ramMb = ramMb,
+                    diskGb = diskGb,
+                    isoPath = null,
+                    firmware = entry.firmware,
+                    autoStart = false,
+                    existingDiskPath = safeDiskPath,
+                    useOverlay = true,
+                    desktopSetup = entry.isDesktopPreset,
+                    cloudInitSeed = true,
+                    cloudInitUser = if (entry.isDesktopPreset) "debian" else "moonvm",
+                    cloudInitPass = "moonvm"
+                )
+                vmRes.onSuccess { vm ->
+                    notify("Created '${vm.name}' overlay VM! Tap Start to boot directly into XFCE Desktop.")
+                    localApi.refreshAll()
+                }.onFailure { err ->
+                    errorManager.recordClassified("QEMU", "Overlay Creation Failed", err.message ?: "Overlay failed")
+                    notify("Overlay creation failed: ${err.message}")
+                }
+                return@launch
+            }
+
             val dlRes = localApi.startIsoDownload(url, entry.isoFilename, entry.sha256, allowCustomHttps = allowCustom, targetDir = targetDir)
             dlRes.onSuccess { taskId ->
                 addLog(LogCategory.SETUP, LogLevel.INFO, "Queued ${entry.imageFormat.uppercase()} download for ${entry.name} (task $taskId)")
                 if (isDiskImage) {
                     val loginMsg = entry.defaultLogin?.let { " • Login: $it" }.orEmpty()
                     val diskPath = "${sys.storageRoot.trimEnd('/')}/VirtualDisks/${entry.isoFilename}"
-                    val needsSeed = entry.isoFilename.contains("generic", ignoreCase = true) ||
+                    val needsSeed = entry.isDesktopPreset ||
+                        entry.isoFilename.contains("generic", ignoreCase = true) ||
                         entry.isoFilename.contains("cloudimg", ignoreCase = true)
                     localApi.createVm(
                         name = vmName.trim().ifEmpty { entry.name },
+                        osId = entry.id,
                         osPreset = entry.name,
                         architecture = entry.architecture,
                         cpuCores = cpuCores,
@@ -1358,7 +1522,10 @@ class MoonVmViewModel(
                         firmware = entry.firmware,
                         autoStart = false,
                         existingDiskPath = diskPath,
-                        cloudInitSeed = needsSeed
+                        desktopSetup = entry.isDesktopPreset,
+                        cloudInitSeed = needsSeed,
+                        cloudInitUser = if (entry.isDesktopPreset) "debian" else "moonvm",
+                        cloudInitPass = "moonvm"
                     )
                     notify("Downloading ${entry.isoFilename} to VirtualDisks$loginMsg")
                     localApi.refreshAll()
@@ -1367,6 +1534,7 @@ class MoonVmViewModel(
                 val isoPath = "${sys.storageRoot.trimEnd('/')}/ISOs/${entry.isoFilename}"
                 val vmRes = localApi.createVm(
                     name = vmName.trim().ifEmpty { entry.name },
+                    osId = entry.id,
                     osPreset = entry.name,
                     architecture = entry.architecture,
                     cpuCores = cpuCores,

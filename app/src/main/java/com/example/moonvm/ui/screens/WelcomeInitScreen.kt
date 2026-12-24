@@ -215,6 +215,9 @@ fun WelcomeInitScreen(
                         }
                     }
                     if (serverStatus.reachable && !serverStatus.authorized) {
+                        OutlinedButton(onClick = { viewModel.syncTermuxTokenFromActiveHost() }, modifier = Modifier.height(48.dp)) {
+                            Text("Auto-Sync via SSH")
+                        }
                         OutlinedButton(onClick = { showTokenConfig = true }, modifier = Modifier.height(48.dp)) {
                             Text("Enter API Token")
                         }

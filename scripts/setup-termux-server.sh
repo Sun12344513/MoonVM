@@ -16,12 +16,12 @@ PID_FILE="$LOG_DIR/automation-server.pid"
 
 ARCH="$(uname -m)"
 echo "[INFO] Detected CPU architecture: $ARCH"
-mkdir -p "$MOONVM_ROOT"/{VirtualDisks,ISOs,Snapshots,Backups,logs,config,server}
+mkdir -p "$MOONVM_ROOT"/{VirtualDisks/Debian12,ISOs,Snapshots,Backups,logs,config,server}
 
 if command -v pkg >/dev/null 2>&1; then
   echo "[INFO] Updating Termux packages..."
   pkg update -y || echo "[WARN] pkg update returned non-zero; continuing."
-  for p in nodejs-lts curl qemu-utils qemu-common qemu-system-aarch64-headless qemu-system-x86-64-headless; do
+  for p in nodejs-lts curl qemu-utils qemu-common qemu-system-aarch64-headless qemu-system-x86-64-headless xorriso netcat-openbsd pulseaudio; do
     if pkg list-all 2>/dev/null | grep -q "^${p}/"; then
       echo "[INFO] Installing $p..."
       pkg install -y "$p" || echo "[WARN] Failed installing $p"

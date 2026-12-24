@@ -20,6 +20,7 @@ const ROOT_DIR = process.env.MOONVM_ROOT || path.join(os.homedir(), 'MoonVM');
 const DIRS = {
   root: ROOT_DIR,
   disks: path.join(ROOT_DIR, 'VirtualDisks'),
+  debian12: path.join(ROOT_DIR, 'VirtualDisks', 'Debian12'),
   isos: path.join(ROOT_DIR, 'ISOs'),
   shared: path.join(ROOT_DIR, 'Shared'),
   snapshots: path.join(ROOT_DIR, 'Snapshots'),
@@ -252,6 +253,18 @@ function collectSystemInfo() {
   const qemuImg = whichBinary('qemu-img');
   const activeQemu = qemuArm || qemuX86;
   const qemuVersion = activeQemu ? runCommandQuick(activeQemu, ['--version']).split('\n')[0] || null : null;
+  const qemuArm64Version = qemuArm ? runCommandQuick(qemuArm, ['--version']).split('\n')[0] || null : null;
+  const qemuX86Version = qemuX86 ? runCommandQuick(qemuX86, ['--version']).split('\n')[0] || null : null;
+  const qemuArm64Machines = qemuArm
+    ? runCommandQuick(qemuArm, ['-machine', 'help']).split('\n').slice(1).map((s) => s.trim().split(/\s+/)[0]).filter(Boolean).slice(0, 20)
+    : [];
+  const qemuX86Machines = qemuX86
+    ? runCommandQuick(qemuX86, ['-machine', 'help']).split('\n').slice(1).map((s) => s.trim().split(/\s+/)[0]).filter(Boolean).slice(0, 20)
+    : [];
+  const qemuDisplays = activeQemu
+    ? runCommandQuick(activeQemu, ['-display', 'help']).split('\n').slice(1).map((s) => s.trim()).filter(Boolean)
+    : [];
+  const cloudInitIsoTool = whichBinary('xorriso') || whichBinary('genisoimage') || whichBinary('mkisofs') || null;
   const accels = activeQemu
     ? runCommandQuick(activeQemu, ['-accel', 'help']).split('\n').slice(1).map((s) => s.trim()).filter(Boolean)
     : [];
@@ -275,7 +288,7 @@ function collectSystemInfo() {
   const cpuUsagePct = cpus.length > 0 ? Math.min(100, Math.round((loadAvg / cpus.length) * 100)) : null;
 
   return {
-    serverVersion: '2.0.0',
+    serverVersion: '2.1.0',
     platform: isTermux ? 'termux' : os.platform(),
     isTermux,
     arch: os.arch(),
@@ -298,6 +311,12 @@ function collectSystemInfo() {
     qemuX86_64: Boolean(qemuX86),
     qemuImgAvailable: Boolean(qemuImg),
     qemuVersion,
+    qemuArm64Version,
+    qemuX86Version,
+    qemuArm64Machines,
+    qemuX86Machines,
+    qemuDisplays,
+    cloudInitIsoTool,
     accelerators: accels,
     totalVms: state.vms.length,
     runningVms: state.vms.filter((v) => v.status === 'RUNNING').length,
@@ -308,9 +327,10 @@ function collectSystemInfo() {
 function getDependencies() {
   const isTermux = Boolean(process.env.TERMUX_VERSION) || fs.existsSync('/data/data/com.termux/files/usr');
   const checks = [
-    { name: 'qemu-img', pkg: isTermux ? 'qemu-utils' : 'qemu-utils', required: true },
+    { name: 'qemu-img', pkg: 'qemu-utils', required: true },
     { name: 'qemu-system-aarch64', pkg: isTermux ? 'qemu-system-aarch64-headless' : 'qemu-system-arm', required: os.arch() === 'arm64' },
     { name: 'qemu-system-x86_64', pkg: isTermux ? 'qemu-system-x86-64-headless' : 'qemu-system-x86', required: os.arch() === 'x64' },
+    { name: 'xorriso', pkg: 'xorriso', required: false },
     { name: 'curl', pkg: 'curl', required: false },
     { name: 'node', pkg: isTermux ? 'nodejs-lts' : 'nodejs', required: true },
   ];
@@ -429,9 +449,10 @@ function downloadIsoStreaming(urlStr, filename, expectedSha256, allowAnyHttps = 
   if (!allowAnyHttps && !ALLOWED_ISO_HOSTS.has(parsed.hostname)) {
     throw new Error(`Host '${parsed.hostname}' is not in the trusted OS mirror allowlist.`);
   }
-  const isDiskTarget = targetDir === 'disks';
-  const baseDir = isDiskTarget ? DIRS.disks : DIRS.isos;
-  const fallbackName = isDiskTarget ? 'image.img' : 'image.iso';
+  const isDiskTarget = targetDir === 'disks' || targetDir === 'debian12';
+  const baseDir = targetDir === 'debian12' ? DIRS.debian12 : (isDiskTarget ? DIRS.disks : DIRS.isos);
+  fs.mkdirSync(baseDir, { recursive: true });
+  const fallbackName = isDiskTarget ? 'image.qcow2' : 'image.iso';
   const safeName = safeId(filename, fallbackName);
   const destPath = path.join(baseDir, safeName);
   const partPath = destPath + '.part';
@@ -553,27 +574,114 @@ function downloadIsoStreaming(urlStr, filename, expectedSha256, allowAnyHttps = 
   return { taskId: task.id, filename: safeName, path: destPath };
 }
 
-function buildCloudInitSeedIso(vmId, vmName, username = 'moonvm', password = 'moonvm') {
+function buildCloudInitSeedIso(vmId, vmName, username = 'debian', password = 'moonvm', desktopMode = false, arch = 'aarch64') {
   const isoTool = whichBinary('xorriso') || whichBinary('genisoimage') || whichBinary('mkisofs');
   if (!isoTool) return null;
   const seedDir = path.join(DIRS.tmp, `seed_${safeId(vmId)}`);
   fs.mkdirSync(seedDir, { recursive: true });
-  const metaData = `instance-id: ${safeId(vmId)}\nlocal-hostname: ${safeId(vmName, 'moonvm').replace(/_/g, '-')}\n`;
-  const userData = [
+  const hostname = safeId(vmName, 'moonvm-debian').toLowerCase().replace(/[^a-z0-9-]/g, '-').slice(0, 32) || 'moonvm-debian';
+  const metaData = `instance-id: ${safeId(vmId)}\nlocal-hostname: ${hostname}\n`;
+  const isAmd64 = String(arch).toLowerCase().includes('x86') || String(arch).toLowerCase().includes('amd64');
+
+  const baseUserData = [
     '#cloud-config',
+    `hostname: ${hostname}`,
+    'manage_etc_hosts: true',
     'ssh_pwauth: true',
     'disable_root: false',
-    `chpasswd:`,
-    `  expire: false`,
-    `  list: |`,
+    'package_update: false',
+    'chpasswd:',
+    '  expire: false',
+    '  list: |',
     `    root:${password}`,
     `    ${username}:${password}`,
-    `users:`,
+    'users:',
     `  - name: ${username}`,
-    `    sudo: ALL=(ALL) NOPASSWD:ALL`,
-    `    shell: /bin/bash`,
-    `    lock_passwd: false`,
-  ].join('\n') + '\n';
+    '    groups: [sudo, audio, video, netdev, plugdev]',
+    '    sudo: ALL=(ALL) NOPASSWD:ALL',
+    '    shell: /bin/bash',
+    '    lock_passwd: false',
+  ];
+
+  if (desktopMode) {
+    const provisionScript = [
+      '#!/bin/bash',
+      'set -u',
+      'MARKER="/var/lib/moonvm/desktop-ready"',
+      'LOG="/var/log/moonvm-install.log"',
+      'STATUS="/var/lib/moonvm/status"',
+      'mkdir -p /var/lib/moonvm /etc/lightdm/lightdm.conf.d',
+      'if [ -f "$MARKER" ]; then exit 0; fi',
+      'echo "installing" > "$STATUS"',
+      'exec >>"$LOG" 2>&1',
+      'export DEBIAN_FRONTEND=noninteractive',
+      'apt-get update -y || true',
+      // Core Desktop & Display Manager (XFCE4 + Xorg + LightDM + XRDP + Audio)
+      'apt-get install -y --no-install-recommends xfce4 xfce4-goodies xfce4-terminal xfce4-taskmanager thunar thunar-archive-plugin mousepad xfdesktop4 xfce4-panel xfce4-pulseaudio-plugin xorg xinit lightdm lightdm-gtk-greeter dbus-x11 pulseaudio pavucontrol alsa-utils xrdp desktop-base || true',
+      // Browser, Office, Graphics, Multimedia, Dev & Utilities
+      'apt-get install -y --no-install-recommends chromium libreoffice-writer libreoffice-calc libreoffice-impress gimp ristretto imagemagick ffmpeg python3 git nano vim htop tmux curl wget unzip zip jq galculator engrampa flatpak zenity net-tools iproute2 fonts-noto fonts-noto-color-emoji fonts-dejavu fonts-liberation fonts-roboto || true',
+      // Windows Compatibility (Wine/Wine64, plus Wine32 on amd64 only)
+      ...(isAmd64
+        ? ['dpkg --add-architecture i386 || true', 'apt-get update -y || true', 'apt-get install -y wine wine64 wine32 || apt-get install -y wine || true']
+        : ['apt-get install -y wine wine64 || apt-get install -y wine || true']),
+      // Configure LightDM auto-login straight into XFCE desktop
+      `cat > /etc/lightdm/lightdm.conf.d/50-moonvm-autologin.conf <<'LDEOF'`,
+      '[Seat:*]',
+      `autologin-user=${username}`,
+      'autologin-user-timeout=0',
+      'user-session=xfce',
+      'LDEOF',
+      // Configure desktop wallpaper, bottom panel dock, and launchers (NO noVNC)
+      `HOME_DIR="/home/${username}"`,
+      'mkdir -p "$HOME_DIR/Desktop" "$HOME_DIR/.config/xfce4/xfconf/xfce-perchannel-xml" "$HOME_DIR/.local/share/backgrounds"',
+      `cat > "$HOME_DIR/.local/share/backgrounds/moonvm-xfce-blue.svg" <<'SVGEOF'`,
+      '<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="800" viewBox="0 0 1280 800">',
+      '<defs><radialGradient id="bg" cx="50%" cy="48%" r="68%"><stop offset="0%" stop-color="#1E90CC"/><stop offset="55%" stop-color="#1473AD"/><stop offset="100%" stop-color="#0B4A77"/></radialGradient></defs>',
+      '<rect width="1280" height="800" fill="url(#bg)"/>',
+      '<g transform="translate(640,400)" fill="#07131D" opacity="0.88"><ellipse cx="0" cy="10" rx="52" ry="30"/><circle cx="-38" cy="-20" r="14"/><circle cx="-18" cy="-26" r="11"/><circle cx="48" cy="-4" r="12"/><path d="M-50 18 Q-95 45 -112 20" stroke="#07131D" stroke-width="6" fill="none" stroke-linecap="round"/></g>',
+      '</svg>',
+      'SVGEOF',
+      'WALL="/usr/share/backgrounds/xfce/xfce-blue.jpg"',
+      '[ -f "$WALL" ] || WALL="$HOME_DIR/.local/share/backgrounds/moonvm-xfce-blue.svg"',
+      `cat > "$HOME_DIR/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml" <<XMLEOF`,
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<channel name="xfce4-desktop" version="1.0"><property name="backdrop" type="empty"><property name="screen0" type="empty"><property name="monitor0" type="empty"><property name="workspace0" type="empty"><property name="color-style" type="int" value="0"/><property name="image-style" type="int" value="5"/><property name="last-image" type="string" value="$WALL"/></property></property><property name="monitorVirtual-1" type="empty"><property name="workspace0" type="empty"><property name="color-style" type="int" value="0"/><property name="image-style" type="int" value="5"/><property name="last-image" type="string" value="$WALL"/></property></property></property></property></channel>',
+      'XMLEOF',
+      'mk_sc() { printf "[Desktop Entry]\\nVersion=1.0\\nType=Application\\nName=%s\\nExec=%s\\nIcon=%s\\nTerminal=false\\n" "$2" "$3" "$4" > "$HOME_DIR/Desktop/$1"; chmod +x "$HOME_DIR/Desktop/$1"; }',
+      'mk_sc Chromium.desktop Chromium "chromium --no-sandbox" chromium',
+      'mk_sc Terminal.desktop "Terminal (F4)" xfce4-terminal utilities-terminal',
+      'mk_sc TextEditor.desktop "Text Editor" mousepad accessories-text-editor',
+      'mk_sc ImageViewer.desktop "Image Viewer" ristretto ristretto',
+      'mk_sc TaskManager.desktop "Task Manager" xfce4-taskmanager utilities-system-monitor',
+      'mk_sc Calculator.desktop Calculator galculator accessories-calculator',
+      'mk_sc ArchiveManager.desktop "Archive Manager" engrampa package-x-generic',
+      'mk_sc FileSystem.desktop "File System" "thunar /" drive-harddisk',
+      `mk_sc Home.desktop Home "thunar $HOME_DIR" user-home`,
+      `cat > "$HOME_DIR/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-keyboard-shortcuts.xml" <<'KBEOF'`,
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<channel name="xfce4-keyboard-shortcuts" version="1.0"><property name="commands" type="empty"><property name="custom" type="empty"><property name="F4" type="string" value="xfce4-terminal"/><property name="&lt;Primary&gt;&lt;Shift&gt;Escape" type="string" value="xfce4-taskmanager"/><property name="&lt;Primary&gt;&lt;Alt&gt;t" type="string" value="xfce4-terminal"/></property></property></channel>',
+      'KBEOF',
+      `chown -R ${username}:${username} "$HOME_DIR"`,
+      'systemctl enable lightdm || true',
+      'systemctl set-default graphical.target || true',
+      'systemctl enable xrdp || true',
+      'date -u +"%Y-%m-%dT%H:%M:%SZ" > "$MARKER"',
+      'echo "ready" > "$STATUS"',
+      'systemctl start lightdm || reboot || true',
+    ].join('\n');
+
+    baseUserData.push('write_files:');
+    baseUserData.push('  - path: /usr/local/sbin/moonvm-setup-desktop.sh');
+    baseUserData.push('    permissions: "0755"');
+    baseUserData.push('    content: |');
+    for (const line of provisionScript.split('\n')) {
+      baseUserData.push(`      ${line}`);
+    }
+    baseUserData.push('runcmd:');
+    baseUserData.push('  - [ /bin/bash, /usr/local/sbin/moonvm-setup-desktop.sh ]');
+  }
+
+  const userData = baseUserData.join('\n') + '\n';
   fs.writeFileSync(path.join(seedDir, 'meta-data'), metaData, 'utf8');
   fs.writeFileSync(path.join(seedDir, 'user-data'), userData, 'utf8');
   const outIso = path.join(DIRS.config, `cidata_${safeId(vmId)}.iso`);
@@ -611,6 +719,64 @@ function createDiskImage(diskPath, format, sizeGb) {
   });
 }
 
+function createOverlayDisk(basePath, overlayPath, sizeGb) {
+  return new Promise((resolve, reject) => {
+    const qemuImg = whichBinary('qemu-img');
+    if (!qemuImg) {
+      return reject(new Error('qemu-img is not installed. Run Dependency Installer first.'));
+    }
+    if (!fs.existsSync(basePath)) {
+      return reject(new Error(`Base QCOW2 image missing at ${basePath}`));
+    }
+    try {
+      execFileSync(qemuImg, ['info', basePath], { stdio: 'ignore', timeout: 8000 });
+    } catch {
+      return reject(new Error(`Base image at ${basePath} failed qemu-img validation.`));
+    }
+    const clampedGb = Math.max(4, Math.min(512, Number(sizeGb) || 16));
+    const child = spawn(qemuImg, ['create', '-f', 'qcow2', '-F', 'qcow2', '-b', basePath, overlayPath, `${clampedGb}G`], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let errOut = '';
+    child.stderr.on('data', (d) => { errOut += d.toString(); });
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code === 0) resolve({ diskPath: overlayPath, backingFile: basePath, sizeGb: clampedGb });
+      else reject(new Error(errOut.trim() || `qemu-img overlay create exited with code ${code}`));
+    });
+  });
+}
+
+function fetchTextHttps(urlStr, redirectsLeft = 4) {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(urlStr);
+    if (parsed.protocol !== 'https:') return reject(new Error('Only HTTPS checksum fetches allowed.'));
+    const req = https.get(parsed, { headers: { 'User-Agent': 'MoonVM/2.1' }, timeout: 12000 }, (res) => {
+      if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location && redirectsLeft > 0) {
+        res.resume();
+        return resolve(fetchTextHttps(new URL(res.headers.location, parsed).toString(), redirectsLeft - 1));
+      }
+      if (res.statusCode !== 200) {
+        res.resume();
+        return reject(new Error(`HTTP ${res.statusCode} fetching checksum index`));
+      }
+      let body = '';
+      res.on('data', (c) => { if (body.length < 256000) body += c.toString('utf8'); });
+      res.on('end', () => resolve(body));
+    });
+    req.on('error', reject);
+    req.on('timeout', () => req.destroy(new Error('Checksum fetch timed out')));
+  });
+}
+
+async function computeFileHash(filePath, algo = 'sha512') {
+  return new Promise((resolve, reject) => {
+    const h = crypto.createHash(algo);
+    const rs = fs.createReadStream(filePath);
+    rs.on('data', (c) => h.update(c));
+    rs.on('error', reject);
+    rs.on('end', () => resolve(h.digest('hex')));
+  });
+}
+
 function buildQemuArgs(vm) {
   const isArm = String(vm.architecture).toLowerCase().includes('arm') || String(vm.architecture).toLowerCase().includes('aarch64');
   const args = ['-name', safeId(vm.name, 'moonvm-guest')];
@@ -629,6 +795,9 @@ function buildQemuArgs(vm) {
       args.push('-accel', 'tcg,thread=multi', '-cpu', 'cortex-a72');
     }
   } else {
+    const binX86 = whichBinary('qemu-system-x86_64');
+    const machines = binX86 ? runCommandQuick(binX86, ['-machine', 'help']) : '';
+    if (machines.includes('q35')) args.push('-machine', 'q35');
     if (kvmOk && os.arch() === 'x64') {
       args.push('-enable-kvm', '-cpu', 'host');
     } else {
@@ -829,8 +998,8 @@ const server = http.createServer(async (req, res) => {
       const task = createTask('INSTALL_DEPS', 'Install QEMU & Dependencies', 2);
       const pm = isTermux ? 'pkg' : 'apt-get';
       const pkgs = isTermux
-        ? ['qemu-utils', 'qemu-system-aarch64-headless', 'qemu-system-x86-64-headless', 'curl']
-        : ['qemu-utils', 'qemu-system-x86', 'ovmf', 'curl'];
+        ? ['qemu-utils', 'qemu-system-aarch64-headless', 'qemu-system-x86-64-headless', 'xorriso', 'netcat-openbsd', 'curl']
+        : ['qemu-utils', 'qemu-system-x86', 'ovmf', 'xorriso', 'curl'];
       const child = spawn(pm, ['install', '-y', ...pkgs], { stdio: ['ignore', 'pipe', 'pipe'] });
       child.stdout.on('data', (d) => updateTask(task, { log: d.toString().trim().slice(0, 200) }));
       child.stderr.on('data', (d) => updateTask(task, { log: d.toString().trim().slice(0, 200) }));
@@ -861,7 +1030,7 @@ const server = http.createServer(async (req, res) => {
       if (!body.url || !body.filename) {
         return sendJson(res, 400, { error: 'url and filename are required' });
       }
-      const targetDir = body.targetDir === 'disks' ? 'disks' : 'isos';
+      const targetDir = body.targetDir === 'debian12' ? 'debian12' : (body.targetDir === 'disks' ? 'disks' : 'isos');
       const started = downloadIsoStreaming(body.url, body.filename, body.sha256 || null, Boolean(body.allowCustomHttps), targetDir);
       return sendJson(res, 202, started);
     }
@@ -877,43 +1046,68 @@ const server = http.createServer(async (req, res) => {
       if (!name) return sendJson(res, 400, { error: 'VM name is required' });
       const id = 'vm_' + crypto.randomUUID().slice(0, 8);
       const diskFormat = body.diskFormat === 'raw' ? 'raw' : 'qcow2';
-      const diskGb = Math.max(1, Math.min(512, Number(body.diskGb) || 16));
+      const diskGb = Math.max(2, Math.min(512, Number(body.diskGb) || 16));
+      const isDesktopPreset = Boolean(body.desktopSetup) || String(body.osId || '').startsWith('debian-12-desktop');
+      const archStr = String(body.architecture || (os.arch() === 'arm64' ? 'aarch64' : 'x86_64'));
+      const isAmd64 = archStr.toLowerCase().includes('x86') || archStr.toLowerCase().includes('amd64');
       const requestedExisting = body.existingDiskPath && typeof body.existingDiskPath === 'string'
         ? path.resolve(body.existingDiskPath)
         : null;
       const existingDisk = requestedExisting && isInsideRoot(requestedExisting) && requestedExisting.startsWith(path.resolve(DIRS.disks) + path.sep)
         ? requestedExisting
         : null;
-      const diskPath = existingDisk || path.join(DIRS.disks, `${safeId(name)}_${id}.${diskFormat}`);
+      const useOverlay = Boolean(body.useOverlay) && Boolean(existingDisk);
+      const targetDir = isDesktopPreset ? DIRS.debian12 : DIRS.disks;
+      fs.mkdirSync(targetDir, { recursive: true });
+      const diskPath = useOverlay
+        ? path.join(targetDir, `${safeId(name)}_${id}.qcow2`)
+        : (existingDisk || path.join(targetDir, `${safeId(name)}_${id}.${diskFormat}`));
 
       const task = createTask('CREATE_VM', `Create VM: ${name}`, body.autoStart ? 3 : 2);
-      if (existingDisk) {
+      let backingFile = null;
+      if (useOverlay) {
+        if (fs.existsSync(existingDisk)) {
+          updateTask(task, { completedSteps: 1, message: `Creating QCOW2 overlay from ${path.basename(existingDisk)}...` });
+          await createOverlayDisk(existingDisk, diskPath, diskGb);
+          backingFile = existingDisk;
+        } else {
+          return sendJson(res, 409, { error: `Base image ${path.basename(existingDisk)} is still downloading. Wait for download to complete before creating overlay.` });
+        }
+      } else if (existingDisk) {
         updateTask(task, { completedSteps: 1, message: `Using existing disk image ${path.basename(existingDisk)}` });
       } else {
         updateTask(task, { completedSteps: 0, message: `Creating ${diskGb}G ${diskFormat.toUpperCase()} disk...` });
         await createDiskImage(diskPath, diskFormat, diskGb);
       }
 
-      const needsCloudSeed = Boolean(body.cloudInitSeed) || /generic|cloudimg/i.test(path.basename(diskPath));
+      const needsCloudSeed = isDesktopPreset || Boolean(body.cloudInitSeed) || /generic|cloudimg/i.test(path.basename(existingDisk || diskPath));
+      const cloudUser = safeId(body.cloudInitUser || (isDesktopPreset ? 'debian' : 'moonvm'), isDesktopPreset ? 'debian' : 'moonvm');
+      const cloudPass = String(body.cloudInitPass || 'moonvm');
       const seedIsoPath = needsCloudSeed
-        ? buildCloudInitSeedIso(id, name, safeId(body.cloudInitUser || 'moonvm', 'moonvm'), String(body.cloudInitPass || 'moonvm'))
+        ? buildCloudInitSeedIso(id, name, cloudUser, cloudPass, isDesktopPreset, archStr)
         : null;
       if (seedIsoPath) {
-        appendLog('INFO', `Created cloud-init seed ISO (${path.basename(seedIsoPath)}) — login moonvm/moonvm or root/moonvm`, id);
+        appendLog('INFO', `Created cloud-init seed ISO (${path.basename(seedIsoPath)}) — login ${cloudUser}/${cloudPass}${isDesktopPreset ? ' (first-boot XFCE4 desktop setup enabled)' : ''}`, id);
+      } else if (needsCloudSeed) {
+        appendLog('WARN', 'cloud-init seed ISO skipped because xorriso/genisoimage/mkisofs is missing. Install xorriso via Dependencies.', id);
       }
 
       const vm = {
         id,
         name,
+        osId: body.osId || null,
         osPreset: String(body.osPreset || 'Linux'),
-        architecture: String(body.architecture || (os.arch() === 'arm64' ? 'aarch64' : 'x86_64')),
+        architecture: archStr,
         cpuCores: Math.max(1, Math.min(16, Number(body.cpuCores) || 2)),
-        ramMb: Math.max(128, Math.min(16384, Number(body.ramMb) || 1024)),
+        ramMb: Math.max(128, Math.min(16384, Number(body.ramMb) || (isDesktopPreset ? (isAmd64 ? 2048 : 1536) : 1024))),
         diskPath,
+        overlayBackingFile: backingFile,
         diskFormat,
         diskGb,
         isoPath: body.isoPath && fs.existsSync(body.isoPath) ? body.isoPath : null,
         seedIsoPath,
+        desktopPreset: isDesktopPreset,
+        desktopStatus: isDesktopPreset ? (seedIsoPath ? 'PREPARING_FIRST_BOOT' : 'MISSING_XORRISO') : null,
         firmware: body.firmware === 'BIOS' ? 'BIOS' : 'UEFI',
         headless: Boolean(body.headless),
         audioEnabled: Boolean(body.audioEnabled),
@@ -929,7 +1123,7 @@ const server = http.createServer(async (req, res) => {
       state.vms.push(vm);
       saveState();
       broadcast({ type: 'vm', vm });
-      updateTask(task, { completedSteps: body.autoStart ? 2 : 2, message: 'VM configured & disk created', log: `Disk ready: ${diskPath}` });
+      updateTask(task, { completedSteps: 2, message: 'VM configured & disk ready', log: `Disk ready: ${diskPath}${backingFile ? ` (overlay -> ${backingFile})` : ''}` });
 
       if (body.autoStart) {
         await startVm(vm);
@@ -938,6 +1132,60 @@ const server = http.createServer(async (req, res) => {
         updateTask(task, { status: 'COMPLETED', progressPct: 100, finishedAt: nowIso() });
       }
       return sendJson(res, 201, { vm, taskId: task.id });
+    }
+
+    if (req.method === 'POST' && p === '/api/vms/resize-disk') {
+      const body = await readJsonBody(req);
+      const vm = state.vms.find((v) => v.id === body.id);
+      if (!vm) return sendJson(res, 404, { error: 'VM not found' });
+      if (vm.pid && isPidAlive(vm.pid)) {
+        return sendJson(res, 409, { error: 'Stop the VM before resizing its disk.' });
+      }
+      const newGb = Math.max(vm.diskGb + 1, Math.min(512, Number(body.diskGb) || (vm.diskGb + 4)));
+      const qemuImg = whichBinary('qemu-img');
+      if (!qemuImg) return sendJson(res, 500, { error: 'qemu-img missing' });
+      runCommandQuick(qemuImg, ['resize', vm.diskPath, `${newGb}G`]);
+      vm.diskGb = newGb;
+      saveState();
+      broadcast({ type: 'vm', vm });
+      return sendJson(res, 200, { vm });
+    }
+
+    const vmStatusMatch = p.match(/^\/api\/vms\/([^/]+)\/status$/);
+    if (req.method === 'GET' && vmStatusMatch) {
+      syncVmLiveStates();
+      const vm = state.vms.find((v) => v.id === vmStatusMatch[1]);
+      if (!vm) return sendJson(res, 404, { error: 'VM not found' });
+      return sendJson(res, 200, {
+        id: vm.id,
+        status: vm.status,
+        pid: vm.pid,
+        architecture: vm.architecture,
+        diskPath: vm.diskPath,
+        overlayBackingFile: vm.overlayBackingFile || null,
+        cloudInitSeedAttached: Boolean(vm.seedIsoPath && fs.existsSync(vm.seedIsoPath)),
+        desktopPreset: Boolean(vm.desktopPreset),
+        desktopStatus: vm.desktopStatus || null,
+        vncPort: vm.vncPort,
+        sshForwardPort: vm.sshForwardPort,
+      });
+    }
+
+    if (req.method === 'POST' && p === '/api/images/verify-checksum') {
+      const body = await readJsonBody(req);
+      const filePath = body.path ? path.resolve(String(body.path)) : '';
+      if (!filePath || !isInsideRoot(filePath) || !fs.existsSync(filePath)) {
+        return sendJson(res, 404, { error: 'Image file not found inside ~/MoonVM' });
+      }
+      const checksumUrl = String(body.checksumIndexUrl || 'https://cloud.debian.org/images/cloud/bookworm/latest/SHA512SUMS');
+      const targetName = String(body.filename || path.basename(filePath));
+      const sumsText = await fetchTextHttps(checksumUrl);
+      const matchLine = sumsText.split('\n').find((l) => l.trim().endsWith(` ${targetName}`) || l.trim().endsWith(`*${targetName}`));
+      if (!matchLine) return sendJson(res, 404, { error: `Checksum entry for ${targetName} not found` });
+      const expected = matchLine.trim().split(/\s+/)[0].toLowerCase();
+      const actual = await computeFileHash(filePath, 'sha512');
+      const ok = actual === expected;
+      return sendJson(res, 200, { ok, filename: targetName, expected, actual, algo: 'sha512' });
     }
 
     if (req.method === 'POST' && ['/api/vms/start', '/api/vms/stop', '/api/vms/pause', '/api/vms/resume', '/api/vms/restart', '/api/vms/delete', '/api/vms/eject-iso'].includes(p)) {
@@ -990,8 +1238,12 @@ const server = http.createServer(async (req, res) => {
           return sendJson(res, 409, { error: 'Stop the VM before deleting it.' });
         }
         state.vms = state.vms.filter((v) => v.id !== vm.id);
-        if (body.deleteDisk && vm.diskPath && isInsideRoot(vm.diskPath) && fs.existsSync(vm.diskPath)) {
+        const isBaseImg = vm.diskPath && /\/base-[^/]+\.qcow2$/i.test(vm.diskPath);
+        if (body.deleteDisk && vm.diskPath && !isBaseImg && isInsideRoot(vm.diskPath) && fs.existsSync(vm.diskPath)) {
           fs.unlinkSync(vm.diskPath);
+        }
+        if (vm.seedIsoPath && isInsideRoot(vm.seedIsoPath) && fs.existsSync(vm.seedIsoPath)) {
+          try { fs.unlinkSync(vm.seedIsoPath); } catch { /* ignore */ }
         }
         saveState();
         return sendJson(res, 200, { deleted: vm.id });
@@ -1023,15 +1275,18 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === 'GET' && p === '/api/storage') {
-      const listDir = (dir) => fs.readdirSync(dir).map((name) => {
+      const listDir = (dir) => fs.existsSync(dir) ? fs.readdirSync(dir).filter((name) => {
+        try { return !fs.statSync(path.join(dir, name)).isDirectory(); } catch { return false; }
+      }).map((name) => {
         const full = path.join(dir, name);
         const st = fs.statSync(full);
-        const inUseBy = state.vms.find((v) => v.diskPath === full || v.isoPath === full)?.name || null;
+        const inUseBy = state.vms.find((v) => v.diskPath === full || v.isoPath === full || v.overlayBackingFile === full)?.name || null;
         return { name, path: full, sizeBytes: st.size, modifiedAt: st.mtime.toISOString(), inUseBy };
-      });
+      }) : [];
+      const allDisks = [...listDir(DIRS.disks), ...listDir(DIRS.debian12)];
       return sendJson(res, 200, {
         root: ROOT_DIR,
-        disks: listDir(DIRS.disks),
+        disks: allDisks,
         isos: listDir(DIRS.isos),
         snapshots: listDir(DIRS.snapshots),
         logs: listDir(DIRS.logs),

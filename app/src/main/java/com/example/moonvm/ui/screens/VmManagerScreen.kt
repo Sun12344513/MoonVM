@@ -32,6 +32,7 @@ import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.PowerSettingsNew
 import androidx.compose.material.icons.outlined.RestartAlt
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material.icons.outlined.Terminal
@@ -98,7 +99,8 @@ fun VmManagerScreen(
     onOpenDesktop: (VmConfig) -> Unit,
     onOpenLocalDesktop: (Int) -> Unit = {},
     onOpenDetails: (VmConfig) -> Unit = {},
-    onOpenAutoSetup: () -> Unit = {}
+    onOpenAutoSetup: () -> Unit = {},
+    onOpenSsh: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val vmsState by viewModel.vmsState.collectAsStateWithLifecycle()
@@ -133,6 +135,7 @@ fun VmManagerScreen(
     var confirmDeleteVm by remember { mutableStateOf<VmConfig?>(null) }
     var confirmForceStopVm by remember { mutableStateOf<VmConfig?>(null) }
     var confirmDeleteLocalVm by remember { mutableStateOf<LocalVmRecord?>(null) }
+    var settingsLocalVm by remember { mutableStateOf<LocalVmRecord?>(null) }
 
     Scaffold(
         containerColor = Color.Transparent,
@@ -355,11 +358,84 @@ fun VmManagerScreen(
                             VmStatusPill(statusEnum)
                         }
                         Spacer(Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            val isDirectQcow2 = lvm.isoPath.isNullOrBlank()
+                            if (isDirectQcow2) {
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = StatusRunning.copy(alpha = 0.14f),
+                                    border = BorderStroke(1.dp, StatusRunning.copy(alpha = 0.45f))
+                                ) {
+                                    Text(
+                                        "DIRECT QCOW2",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
+                                        color = StatusRunning,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                    )
+                                }
+                            }
+                            if (!lvm.overlayBackingFile.isNullOrBlank()) {
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = LuminousCyan.copy(alpha = 0.12f),
+                                    border = BorderStroke(1.dp, LuminousCyan.copy(alpha = 0.4f))
+                                ) {
+                                    Text(
+                                        "OVERLAY",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
+                                        color = LuminousCyan,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                    )
+                                }
+                            }
+                            if (lvm.desktopPreset || !lvm.desktopStatus.isNullOrBlank()) {
+                                val badgeText = when {
+                                    lvm.desktopStatus.isNullOrBlank() -> "XFCE DESKTOP"
+                                    lvm.desktopStatus.contains("MISSING", ignoreCase = true) -> lvm.desktopStatus.replace('_', ' ')
+                                    else -> lvm.desktopStatus.replace('_', ' ').uppercase()
+                                }
+                                val badgeColor = if (badgeText.contains("MISSING")) StatusWarning else ElectricBlue
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = badgeColor.copy(alpha = 0.14f),
+                                    border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.45f))
+                                ) {
+                                    Text(
+                                        badgeText,
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
+                                        color = badgeColor,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                    )
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(6.dp))
                         Text(
-                            "${lvm.cpuCores} vCPU | ${lvm.ramMb} MB RAM | ${lvm.diskGb} GB | VNC :${lvm.vncPort} | PID ${lvm.pid ?: "N/A"}",
+                            "${lvm.cpuCores} vCPU | ${lvm.ramMb} MB RAM | ${lvm.diskGb} GB | VNC :${lvm.vncPort} | SSH :${lvm.sshForwardPort} | PID ${lvm.pid ?: "N/A"}",
                             style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
                             color = LuminousCyan
                         )
+                        if (!lvm.overlayBackingFile.isNullOrBlank()) {
+                            val backingName = lvm.overlayBackingFile.substringAfterLast('/')
+                            Text(
+                                "Base: $backingName (read-only)",
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
+                                color = TextMuted,
+                                maxLines = 1
+                            )
+                        }
+                        if (!lvm.seedIsoPath.isNullOrBlank()) {
+                            Text(
+                                "cloud-init: ${lvm.seedIsoPath.substringAfterLast('/')}",
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
+                                color = TextMuted,
+                                maxLines = 1
+                            )
+                        }
                         if (!lvm.isoPath.isNullOrBlank()) {
                             Text(
                                 "ISO: ${lvm.isoPath}",
@@ -376,11 +452,35 @@ fun VmManagerScreen(
                             Button(
                                 onClick = { viewModel.localVmAction("/api/vms/start", lvm.id) },
                                 colors = ButtonDefaults.buttonColors(containerColor = StatusRunning),
-                                modifier = Modifier.height(48.dp)
+                                modifier = Modifier.height(48.dp).testTag("local_vm_start_${lvm.id}")
                             ) {
                                 Icon(Icons.Outlined.PlayArrow, null, Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
                                 Text("Start")
+                            }
+                            OutlinedButton(
+                                onClick = { onOpenLocalDesktop(lvm.vncPort) },
+                                modifier = Modifier.height(48.dp).testTag("local_vm_open_desktop_${lvm.id}")
+                            ) {
+                                Icon(Icons.Outlined.DesktopWindows, null, tint = LuminousCyan, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Open Desktop", color = LuminousCyan)
+                            }
+                            OutlinedButton(
+                                onClick = onOpenSsh,
+                                modifier = Modifier.height(48.dp).testTag("local_vm_ssh_${lvm.id}")
+                            ) {
+                                Icon(Icons.Outlined.Terminal, null, tint = ElectricBlue, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("SSH Terminal", color = ElectricBlue)
+                            }
+                            OutlinedButton(
+                                onClick = { settingsLocalVm = lvm },
+                                modifier = Modifier.height(48.dp).testTag("local_vm_settings_${lvm.id}")
+                            ) {
+                                Icon(Icons.Outlined.Settings, null, Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("VM Settings")
                             }
                             OutlinedButton(onClick = { viewModel.localVmAction("/api/vms/stop", lvm.id) }, modifier = Modifier.height(48.dp)) {
                                 Icon(Icons.Outlined.Stop, null, Modifier.size(16.dp))
@@ -411,11 +511,6 @@ fun VmManagerScreen(
                                     Spacer(Modifier.width(4.dp))
                                     Text("Eject ISO")
                                 }
-                            }
-                            OutlinedButton(onClick = { onOpenLocalDesktop(lvm.vncPort) }, modifier = Modifier.height(48.dp)) {
-                                Icon(Icons.Outlined.DesktopWindows, null, tint = LuminousCyan, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Desktop", color = LuminousCyan)
                             }
                             IconButton(onClick = { confirmDeleteLocalVm = lvm }) {
                                 Icon(Icons.Outlined.DeleteOutline, contentDescription = "Delete local VM", tint = StatusError)
@@ -670,6 +765,107 @@ fun VmManagerScreen(
                 }
             },
             dismissButton = { TextButton(onClick = { confirmDeleteLocalVm = null }) { Text("Cancel") } }
+        )
+    }
+
+    settingsLocalVm?.let { lvm ->
+        AlertDialog(
+            onDismissRequest = { settingsLocalVm = null },
+            title = { Text("VM Settings: ${lvm.name}") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = TerminalBackground,
+                        border = BorderStroke(1.dp, GlassBorder)
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                "OS: ${lvm.osPreset} (${lvm.osId ?: "custom"})",
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
+                                color = LuminousCyan
+                            )
+                            Text(
+                                "Arch: ${lvm.architecture} | ${lvm.cpuCores} vCPU | ${lvm.ramMb} MB RAM",
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
+                                color = TextSecondary
+                            )
+                            Text(
+                                "Disk (${lvm.diskGb} GB): ${lvm.diskPath}",
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
+                                color = TextSecondary
+                            )
+                            if (!lvm.overlayBackingFile.isNullOrBlank()) {
+                                Text(
+                                    "Backing Base (read-only): ${lvm.overlayBackingFile}",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
+                                    color = StatusRunning
+                                )
+                            }
+                            Text(
+                                "cloud-init seed: ${lvm.seedIsoPath ?: "None"}",
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
+                                color = if (!lvm.seedIsoPath.isNullOrBlank()) LuminousCyan else TextMuted
+                            )
+                            if (lvm.desktopPreset || !lvm.desktopStatus.isNullOrBlank()) {
+                                Text(
+                                    "Desktop status: ${lvm.desktopStatus ?: "XFCE Desktop preset"}",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
+                                    color = ElectricBlue
+                                )
+                            }
+                            Text(
+                                "VNC Desktop: 127.0.0.1:${lvm.vncPort}",
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
+                                color = TextSecondary
+                            )
+                            Text(
+                                "Guest SSH Forward: 127.0.0.1:${lvm.sshForwardPort}",
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
+                                color = TextSecondary
+                            )
+                        }
+                    }
+                    if (lvm.desktopPreset || lvm.osId?.startsWith("debian-12-desktop") == true) {
+                        Text(
+                            "Default Guest Login: debian / moonvm (sudo NOPASSWD). LightDM auto-logins directly into XFCE after first-boot provisioning completes.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary
+                        )
+                    }
+                    Text(
+                        "Disk expansion uses qemu-img resize safely on stopped VMs. Data inside the overlay disk is preserved; base QCOW2 images remain untouched.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextMuted
+                    )
+                    Button(
+                        onClick = {
+                            val newSize = lvm.diskGb + 4
+                            viewModel.resizeLocalVmDisk(lvm.id, newSize)
+                            settingsLocalVm = null
+                        },
+                        enabled = lvm.status != "RUNNING",
+                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("expand_disk_button")
+                    ) {
+                        Text(
+                            if (lvm.status == "RUNNING") "Stop VM to Expand Disk"
+                            else "Expand Disk (+4 GB -> ${lvm.diskGb + 4} GB)"
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = { settingsLocalVm = null },
+                    modifier = Modifier.height(48.dp)
+                ) { Text("Close") }
+            }
         )
     }
 

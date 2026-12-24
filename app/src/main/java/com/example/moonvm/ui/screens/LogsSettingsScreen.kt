@@ -446,11 +446,12 @@ fun SettingsScreen(
                 modifier = Modifier.fillMaxWidth()
             )
             Spacer(Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                     onClick = { viewModel.saveLocalApiConfig(localApiUrl, localApiToken) },
                     colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue)
                 ) { Text("Save & Connect") }
+                OutlinedButton(onClick = { viewModel.syncTermuxTokenFromActiveHost() }) { Text("Auto-Sync SSH") }
                 OutlinedButton(onClick = { viewModel.setShowWizard(true) }) { Text("Initialize UI") }
             }
         }

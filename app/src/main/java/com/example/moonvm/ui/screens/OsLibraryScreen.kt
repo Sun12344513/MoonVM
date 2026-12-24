@@ -361,6 +361,7 @@ fun OsLibraryScreen(
                         Text(
                             when {
                                 entry.requiresUserSuppliedIso -> "Configure (BYO ISO)"
+                                entry.isDesktopPreset -> "Create VM"
                                 entry.imageFormat.lowercase() != "iso" -> "Download ${entry.imageFormat.uppercase()}"
                                 else -> "Create & Auto-Install"
                             }
@@ -374,7 +375,8 @@ fun OsLibraryScreen(
 
     selectedEntry?.let { entry ->
         val isDiskImage = entry.imageFormat.lowercase() != "iso"
-        var vmName by remember(entry.id) { mutableStateOf(entry.name.replace(" ", "-").take(24)) }
+        val isDesktop = entry.isDesktopPreset
+        var vmName by remember(entry.id) { mutableStateOf(entry.name.substringBefore(" (").take(24)) }
         var ramMb by remember(entry.id) { mutableStateOf(entry.recommendedRamMb.toString()) }
         var cpuCores by remember(entry.id) { mutableStateOf("2") }
         var diskGb by remember(entry.id) { mutableStateOf(entry.minDiskGb.toString()) }
@@ -382,14 +384,36 @@ fun OsLibraryScreen(
 
         val availRamMb = ((sysInfo?.ramFreeBytes ?: localTel.ramAvailableBytes ?: 0L) / 1048576L)
         val reqRam = ramMb.toIntOrNull() ?: entry.recommendedRamMb
-        val ramWarn = !isDiskImage && availRamMb > 0L && reqRam > availRamMb
+        val ramWarn = availRamMb > 0L && reqRam > availRamMb
+        val freeDiskGb = ((sysInfo?.diskFreeBytes ?: localTel.storageFreeBytes ?: 0L) / 1073741824L)
+        val diskWarn = freeDiskGb in 1..3
 
         AlertDialog(
             onDismissRequest = { selectedEntry = null },
-            title = { Text(if (isDiskImage) "Download ${entry.name}" else "Create ${entry.name} VM") },
+            title = { Text(if (isDesktop) "Create ${entry.name}" else if (isDiskImage) "Download ${entry.name}" else "Create ${entry.name} VM") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (isDiskImage) {
+                    if (isDesktop) {
+                        OutlinedTextField(value = vmName, onValueChange = { vmName = it }, label = { Text("VM Name") }, singleLine = true)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(value = cpuCores, onValueChange = { cpuCores = it.filter(Char::isDigit) }, label = { Text("vCPU") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true, modifier = Modifier.weight(1f))
+                            OutlinedTextField(value = ramMb, onValueChange = { ramMb = it.filter(Char::isDigit) }, label = { Text("RAM (MB)") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true, modifier = Modifier.weight(1f))
+                        }
+                        OutlinedTextField(value = diskGb, onValueChange = { diskGb = it.filter(Char::isDigit) }, label = { Text("Overlay Disk (GB)") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true)
+                        entry.defaultLogin?.let { login ->
+                            Text("Auto-login: $login", style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily), color = StatusRunning)
+                        }
+                        if (entry.architecture == "x86_64" && hostArch.lowercase().contains("arm")) {
+                            Text("Note: AMD64 runs under TCG software emulation on ARM64 phones (slower than ARM64).", style = MaterialTheme.typography.labelSmall, color = StatusWarning)
+                        }
+                        if (ramWarn) {
+                            Text("Warning: Requested $reqRam MB exceeds available RAM ($availRamMb MB). Lower RAM if QEMU fails to start.", style = MaterialTheme.typography.bodySmall, color = StatusError)
+                        }
+                        if (diskWarn) {
+                            Text("Warning: Low host storage ($freeDiskGb GB free).", style = MaterialTheme.typography.bodySmall, color = StatusWarning)
+                        }
+                        Text("Pipeline: Base QCOW2 → SHA-512 Check → Overlay Disk → Cloud-Init XFCE4 → Boot to Desktop", style = MaterialTheme.typography.labelSmall, color = TextMuted)
+                    } else if (isDiskImage) {
                         Text(
                             "Downloads ${entry.isoFilename} directly to ~/MoonVM/VirtualDisks/ and registers a ready-to-boot VM (no slow ISO setup).",
                             style = MaterialTheme.typography.bodySmall,
@@ -455,9 +479,9 @@ fun OsLibraryScreen(
                             customUrl = customUrl.takeIf { it.isNotBlank() }
                         )
                         selectedEntry = null
-                        onNavigate("automation")
+                        onNavigate(if (isDesktop) "vms" else "automation")
                     }
-                ) { Text(if (isDiskImage) "Download ${entry.imageFormat.uppercase()}" else "Create VM") }
+                ) { Text(if (isDesktop) "Create VM" else if (isDiskImage) "Download ${entry.imageFormat.uppercase()}" else "Create VM") }
             },
             dismissButton = { TextButton(onClick = { selectedEntry = null }) { Text("Cancel") } }
         )

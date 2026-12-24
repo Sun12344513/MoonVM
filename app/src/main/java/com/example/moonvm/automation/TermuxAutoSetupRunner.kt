@@ -246,19 +246,29 @@ class TermuxAutoSetupRunner(
         val quotedCandidates = candidates.distinct().joinToString(" ") { QemuSanitizer.shellQuote(it) }
 
         if (isDiskImage) {
-            val safeFile = QemuSanitizer.safeIdentifier(entry.isoFilename, "cloud.qcow2")
-            val diskPath = "~/MoonVM/VirtualDisks/$safeFile"
+            val isOverlay = entry.usesOverlayDisk && !entry.overlaySubdir.isNullOrBlank()
+            val subdir = if (isOverlay) "${entry.overlaySubdir}/" else ""
+            val safeFile = if (isOverlay) {
+                val archTag = if (entry.architecture.contains("x86") || entry.architecture.contains("amd64")) "amd64" else "arm64"
+                "base-$archTag.qcow2"
+            } else {
+                QemuSanitizer.safeIdentifier(entry.isoFilename, "cloud.qcow2")
+            }
+            val safeOverlayName = QemuSanitizer.safeIdentifier(vmName.lowercase().replace(" ", "_"), "debian12") + ".qcow2"
+            val baseDiskPath = "~/MoonVM/VirtualDisks/$subdir$safeFile"
+            val outDiskPath = if (isOverlay) "~/MoonVM/VirtualDisks/$subdir$safeOverlayName" else baseDiskPath
             setRunning(true, "Downloading ${entry.name} (${entry.imageFormat.uppercase()})...")
-            setStep("os", AutoStepStatus.RUNNING, "Resolving official cloud mirror for $safeFile...")
-            log("$ Provisioning Cloud Image ${entry.name} (No Root / No ADB): Disk=$diskPath (resize ${clampedGb}G)")
+            setStep("os", AutoStepStatus.RUNNING, "Resolving official cloud mirror for ${entry.isoFilename}...")
+            log("$ Provisioning ${entry.name} (No Root / No ADB): Base=$baseDiskPath | Disk=$outDiskPath (${clampedGb}G)")
             entry.defaultLogin?.let { log("[LOGIN] Default login: $it") }
 
             val cmd = buildString {
                 append("set -e; ")
-                append("mkdir -p \"\$HOME/MoonVM/VirtualDisks\"; ")
-                append("DISK=\"\$HOME/MoonVM/VirtualDisks/$safeFile\"; ")
-                append("if [ -s \"\$DISK\" ]; then ")
-                append("echo \"[OK] Cloud image already downloaded: \$DISK (\$(du -h \"\$DISK\" | awk '{print \$1}'))\"; ")
+                append("mkdir -p \"\$HOME/MoonVM/VirtualDisks/$subdir\"; ")
+                append("BASE=\"\$HOME/MoonVM/VirtualDisks/$subdir$safeFile\"; ")
+                append("DISK=\"\$HOME/MoonVM/VirtualDisks/$subdir${if (isOverlay) safeOverlayName else safeFile}\"; ")
+                append("if [ -s \"\$BASE\" ]; then ")
+                append("echo \"[OK] Base image already downloaded: \$BASE (\$(du -h \"\$BASE\" | awk '{print \$1}'))\"; ")
                 append("else ")
                 append("RESOLVED_URL=\"\"; ")
                 if (quotedCandidates.isNotBlank()) {
@@ -273,21 +283,26 @@ class TermuxAutoSetupRunner(
                     append("if [ -z \"\$RESOLVED_URL\" ]; then ")
                     append("echo \"[RESOLVE] Checking live mirror index: $qIndex\"; ")
                     append("FILE=\$(curl -fsL --max-time 15 $qIndex | grep -oE $qRegex | sort -Vu | tail -n 1 || true); ")
-                    append("if [ -n \"\$FILE\" ]; then BASE=$qIndex; RESOLVED_URL=\"\${BASE%/}/\${FILE}\"; fi; ")
+                    append("if [ -n \"\$FILE\" ]; then BASE_IDX=$qIndex; RESOLVED_URL=\"\${BASE_IDX%/}/\${FILE}\"; fi; ")
                     append("fi; ")
                 }
                 append("if [ -z \"\$RESOLVED_URL\" ]; then ")
-                append("echo \"[ERROR] No reachable official cloud mirror found for ${entry.name}. Check internet or try Debian 12 NoCloud.\"; exit 22; fi; ")
+                append("echo \"[ERROR] No reachable official cloud mirror found for ${entry.name}. Check internet connection.\"; exit 22; fi; ")
                 append("echo \"[RESOLVED] \$RESOLVED_URL\"; ")
                 append("echo \"[DOWNLOAD] Fetching verified cloud image (resumable)...\"; ")
-                append("curl -fL --retry 3 --connect-timeout 20 -C - --progress-bar -o \"\${DISK}.part\" \"\$RESOLVED_URL\"; ")
-                append("mv \"\${DISK}.part\" \"\$DISK\"; ")
-                append("echo \"[OK] Saved cloud image: \$DISK (\$(du -h \"\$DISK\" | awk '{print \$1}'))\"; ")
+                append("curl -fL --retry 3 --connect-timeout 20 -C - --progress-bar -o \"\${BASE}.part\" \"\$RESOLVED_URL\"; ")
+                append("mv \"\${BASE}.part\" \"\$BASE\"; ")
+                append("echo \"[OK] Saved base image: \$BASE (\$(du -h \"\$BASE\" | awk '{print \$1}'))\"; ")
                 append("fi; ")
-                if (entry.imageFormat.lowercase() == "qcow2") {
+                if (isOverlay) {
+                    append("if [ ! -f \"\$DISK\" ]; then ")
+                    append("echo \"[OVERLAY] Creating writable QCOW2 overlay (${clampedGb}G) backed by read-only base...\"; ")
+                    append("qemu-img create -f qcow2 -F qcow2 -b \"\$BASE\" \"\$DISK\" ${clampedGb}G; ")
+                    append("else echo \"[OK] Overlay disk preserved: \$DISK\"; fi; ")
+                } else if (entry.imageFormat.lowercase() == "qcow2") {
                     append("qemu-img resize \"\$DISK\" ${clampedGb}G >/dev/null 2>&1 || true; ")
                 }
-                append("qemu-img info --output=human \"\$DISK\" | head -n 6; ")
+                append("qemu-img info --output=human \"\$DISK\" | head -n 8; ")
                 entry.defaultLogin?.let { login ->
                     append("echo \"[LOGIN] ${login.replace("\"", "'")}\"; ")
                 }
@@ -296,9 +311,9 @@ class TermuxAutoSetupRunner(
             val res = sshManager.execCommandStreaming(cfg, cmd) { log(it) }
             return res.fold(
                 onSuccess = {
-                    setStep("os", AutoStepStatus.OK, "Ready: $safeFile")
+                    setStep("os", AutoStepStatus.OK, if (isOverlay) "Overlay ready: $safeOverlayName" else "Ready: $safeFile")
                     setRunning(false)
-                    Result.success(diskPath to "")
+                    Result.success(outDiskPath to "")
                 },
                 onFailure = { err ->
                     val msg = err.message ?: "Cloud image download failed"

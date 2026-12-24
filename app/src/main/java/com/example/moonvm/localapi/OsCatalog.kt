@@ -17,6 +17,7 @@ data class OsCatalogEntry(
     val isoIndexUrl: String? = null,
     val isoFilenameRegex: String? = null,
     val sha256: String? = null,
+    val checksumIndexUrl: String? = null,
     val minRamMb: Int,
     val recommendedRamMb: Int,
     val minDiskGb: Int,
@@ -27,18 +28,72 @@ data class OsCatalogEntry(
     val imageFormat: String = "iso",
     val defaultLogin: String? = null,
     val sourceLabel: String = "Official Mirror",
-    val verifiedOfficial: Boolean = true
+    val verifiedOfficial: Boolean = true,
+    val isDesktopPreset: Boolean = false,
+    val desktopEnvironment: String? = null,
+    val usesOverlayDisk: Boolean = false,
+    val overlaySubdir: String? = null
 )
 
 /**
  * Curated official operating system distribution catalog.
- * Defaults to pre-built, fast-booting official .qcow2 / .img cloud images instead of slow .iso
- * installers. NoCloud variants allow immediate local console login without cloud-init lockouts.
- * Windows 10/11 require user-supplied official Microsoft ISOs (no free public .qcow2 mirror exists).
+ * Defaults to Debian 12 Desktop (XFCE) direct QCOW2 boot backed by a read-only official base image
+ * and a per-VM writable QCOW2 overlay with first-boot cloud-init provisioning.
+ * All UI copy is strictly English.
  */
 object OsCatalog {
     val entries: List<OsCatalogEntry> = listOf(
-        // --- VERIFIED PRE-BUILT CLOUD IMAGES (.QCOW2 / .IMG) — DEFAULT & RECOMMENDED ---
+        // --- DEBIAN 12 DESKTOP (XFCE) — DIRECT QCOW2 BOOT (NEW DEFAULT) ---
+        OsCatalogEntry(
+            id = "debian-12-desktop",
+            name = "Debian 12 Desktop (XFCE)",
+            family = OsFamily.LINUX,
+            version = "12",
+            architecture = "aarch64",
+            isoFilename = "debian-12-generic-arm64.qcow2",
+            officialIsoUrl = "https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-generic-arm64.qcow2",
+            checksumIndexUrl = "https://cloud.debian.org/images/cloud/bookworm/latest/SHA512SUMS",
+            minRamMb = 1536,
+            recommendedRamMb = 2048,
+            minDiskGb = 16,
+            firmware = "UEFI",
+            imageFormat = "qcow2",
+            supportsUnattended = true,
+            isDesktopPreset = true,
+            desktopEnvironment = "XFCE4",
+            usesOverlayDisk = true,
+            overlaySubdir = "Debian12",
+            defaultLogin = "debian / moonvm (LightDM auto-login after first boot)",
+            sourceLabel = "Official Debian Cloud (cloud.debian.org)",
+            verifiedOfficial = true,
+            installNote = "Debian 12 Bookworm with XFCE Desktop, Chromium, LibreOffice, GIMP, Wine and development utilities. Direct QCOW2 boot."
+        ),
+        OsCatalogEntry(
+            id = "debian-12-desktop-amd64",
+            name = "Debian 12 Desktop (XFCE • AMD64)",
+            family = OsFamily.LINUX,
+            version = "12",
+            architecture = "x86_64",
+            isoFilename = "debian-12-generic-amd64.qcow2",
+            officialIsoUrl = "https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-generic-amd64.qcow2",
+            checksumIndexUrl = "https://cloud.debian.org/images/cloud/bookworm/latest/SHA512SUMS",
+            minRamMb = 2048,
+            recommendedRamMb = 3072,
+            minDiskGb = 20,
+            firmware = "UEFI",
+            imageFormat = "qcow2",
+            supportsUnattended = true,
+            isDesktopPreset = true,
+            desktopEnvironment = "XFCE4",
+            usesOverlayDisk = true,
+            overlaySubdir = "Debian12",
+            defaultLogin = "debian / moonvm (LightDM auto-login after first boot)",
+            sourceLabel = "Official Debian Cloud (cloud.debian.org)",
+            verifiedOfficial = true,
+            installNote = "Debian 12 Bookworm with XFCE Desktop, Chromium, LibreOffice, GIMP, Wine and development utilities. Direct QCOW2 boot. AMD64 runs via slower TCG emulation on ARM64 phones."
+        ),
+
+        // --- OTHER VERIFIED PRE-BUILT CLOUD IMAGES (.QCOW2 / .IMG) ---
         OsCatalogEntry(
             id = "debian-12-nocloud-arm64-qcow2",
             name = "Debian 12 NoCloud",
@@ -47,6 +102,7 @@ object OsCatalog {
             architecture = "aarch64",
             isoFilename = "debian-12-nocloud-arm64.qcow2",
             officialIsoUrl = "https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-nocloud-arm64.qcow2",
+            checksumIndexUrl = "https://cloud.debian.org/images/cloud/bookworm/latest/SHA512SUMS",
             minRamMb = 512,
             recommendedRamMb = 1024,
             minDiskGb = 10,
@@ -55,7 +111,7 @@ object OsCatalog {
             defaultLogin = "root (no password — run 'passwd' after login)",
             sourceLabel = "Official Debian Cloud (cloud.debian.org)",
             verifiedOfficial = true,
-            installNote = "Recommended default! Pre-installed Debian 12 .qcow2 built for local QEMU (no cloud-init lock). After login, run setup-desktop-xfce.sh for full XFCE blue desktop + Chromium + Terminal (F4) + Audio (no noVNC)."
+            installNote = "Minimal headless Debian 12 .qcow2 built for local QEMU (no cloud-init lock). Use 'Debian 12 Desktop (XFCE)' above for automatic graphical desktop."
         ),
         OsCatalogEntry(
             id = "debian-13-nocloud-arm64-qcow2",
@@ -65,6 +121,7 @@ object OsCatalog {
             architecture = "aarch64",
             isoFilename = "debian-13-nocloud-arm64.qcow2",
             officialIsoUrl = "https://cloud.debian.org/images/cloud/trixie/latest/debian-13-nocloud-arm64.qcow2",
+            checksumIndexUrl = "https://cloud.debian.org/images/cloud/trixie/latest/SHA512SUMS",
             minRamMb = 512,
             recommendedRamMb = 1024,
             minDiskGb = 10,
@@ -91,7 +148,7 @@ object OsCatalog {
             defaultLogin = "cirros / gocubsgo",
             sourceLabel = "Official CirrOS Mirror (download.cirros-cloud.net)",
             verifiedOfficial = true,
-            installNote = "Tiny ~16 MB official ARM64 .img disk for instant boot testing. Log in with cirros / gocubsgo."
+            installNote = "Tiny ~16 MB official ARM64 .img disk for fast boot testing. Log in with cirros / gocubsgo."
         ),
         OsCatalogEntry(
             id = "alpine-nocloud-arm64-qcow2",
@@ -129,10 +186,10 @@ object OsCatalog {
             minDiskGb = 10,
             firmware = "UEFI",
             imageFormat = "img",
-            defaultLogin = "Cloud-init required (moonvm / moonvm if seed attached)",
+            defaultLogin = "moonvm / moonvm (cloud-init seed attached)",
             sourceLabel = "Official Ubuntu Cloud (cloud-images.ubuntu.com)",
             verifiedOfficial = true,
-            installNote = "Official Canonical Ubuntu 24.04 LTS ARM64 .img. Requires cloud-init seed ISO (auto-created by updated MoonVM server when xorriso/genisoimage/mkisofs is installed)."
+            installNote = "Official Canonical Ubuntu 24.04 LTS ARM64 .img. Requires cloud-init seed ISO (generated automatically when xorriso/genisoimage/mkisofs is installed)."
         ),
         OsCatalogEntry(
             id = "debian-12-cloud-arm64-qcow2",
@@ -142,15 +199,16 @@ object OsCatalog {
             architecture = "aarch64",
             isoFilename = "debian-12-generic-arm64.qcow2",
             officialIsoUrl = "https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-generic-arm64.qcow2",
+            checksumIndexUrl = "https://cloud.debian.org/images/cloud/bookworm/latest/SHA512SUMS",
             minRamMb = 512,
             recommendedRamMb = 1024,
             minDiskGb = 10,
             firmware = "UEFI",
             imageFormat = "qcow2",
-            defaultLogin = "Cloud-init required (password locked without seed!)",
+            defaultLogin = "moonvm / moonvm (requires cloud-init seed)",
             sourceLabel = "Official Debian Cloud (cloud.debian.org)",
             verifiedOfficial = true,
-            installNote = "NOTE: 'generic' locks root login unless a cloud-init seed ISO is attached. Prefer 'Debian 12 NoCloud' above to avoid Login incorrect!"
+            installNote = "Headless generic image (password locked unless cloud-init seed is attached). Prefer 'Debian 12 Desktop (XFCE)' or 'Debian 12 NoCloud'."
         ),
 
         // --- WINDOWS (NO FREE OFFICIAL PUBLIC QCOW2 — BYO OFFICIAL ISO) ---
@@ -167,7 +225,7 @@ object OsCatalog {
             minDiskGb = 40,
             firmware = "UEFI",
             requiresUserSuppliedIso = true,
-            defaultLogin = "Set during Windows setup (no pre-built official image)",
+            defaultLogin = "Set during Windows setup (no official free QCOW2)",
             sourceLabel = "Microsoft Official Portal (microsoft.com)",
             verifiedOfficial = true,
             installNote = "No official free Windows .qcow2 exists — avoid untrusted third-party images. Import your official Microsoft ISO (very slow under TCG on ARM64 phones)."
@@ -185,7 +243,7 @@ object OsCatalog {
             minDiskGb = 64,
             firmware = "UEFI",
             requiresUserSuppliedIso = true,
-            defaultLogin = "Set during Windows setup (no pre-built official image)",
+            defaultLogin = "Set during Windows setup (no official free QCOW2)",
             sourceLabel = "Microsoft Official Portal (microsoft.com)",
             verifiedOfficial = true,
             installNote = "No official free Windows .qcow2 exists. Supply your official Microsoft ARM64 ISO (>=4 GB free RAM & UEFI required)."
@@ -215,7 +273,7 @@ object OsCatalog {
             defaultLogin = "Set during interactive installer",
             sourceLabel = "Official Debian CDImage (cdimage.debian.org)",
             verifiedOfficial = true,
-            installNote = "Slow full installer ISO. Use 'Debian 12 NoCloud (.qcow2)' above for fast boot without waiting on setup."
+            installNote = "Slow full installer ISO. Use 'Debian 12 Desktop (XFCE)' for direct QCOW2 boot without waiting on setup."
         ),
         OsCatalogEntry(
             id = "debian-13-arm64",
@@ -351,7 +409,7 @@ object OsCatalog {
     )
 
     fun defaultCloudImage(): OsCatalogEntry {
-        return entries.firstOrNull { it.id == "debian-12-nocloud-arm64-qcow2" }
+        return entries.firstOrNull { it.id == "debian-12-desktop" }
             ?: entries.firstOrNull { it.imageFormat.lowercase() != "iso" && !it.requiresUserSuppliedIso }
             ?: entries.first()
     }
