@@ -12,7 +12,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, spawnSync, execFileSync } from 'node:child_process';
 
 const BIND_HOST = process.env.MOONVM_HOST || '127.0.0.1';
 const BIND_PORT = Number(process.env.MOONVM_PORT || 7788);
@@ -201,6 +201,11 @@ function fetchMirrorDirectory(dirUrl, redirectsLeft = 4) {
 }
 
 function whichBinary(name) {
+  const localBin = path.join(ROOT_DIR, 'bin', name);
+  try {
+    fs.accessSync(localBin, fs.constants.X_OK);
+    return localBin;
+  } catch { /* continue */ }
   const pathEnv = process.env.PATH || '';
   for (const dir of pathEnv.split(path.delimiter)) {
     const full = path.join(dir, name);
@@ -399,14 +404,200 @@ function findUefiFirmware(arch) {
   const candidates = isArm
     ? [
         path.join(prefix, 'share/qemu/edk2-aarch64-code.fd'),
+        path.join(DIRS.config, 'edk2-aarch64-code.fd'),
         '/usr/share/AAVMF/AAVMF_CODE.fd',
         '/usr/share/qemu-efi-aarch64/QEMU_EFI.fd',
       ]
     : [
         path.join(prefix, 'share/qemu/edk2-x86_64-code.fd'),
+        path.join(DIRS.config, 'edk2-x86_64-code.fd'),
         '/usr/share/OVMF/OVMF_CODE.fd',
       ];
   return candidates.find((p) => fs.existsSync(p)) || null;
+}
+
+/**
+ * Pure-JS ISO-9660 + Rock Ridge (NoCloud / cidata) image generator.
+ * Guarantees cloud-init seed ISO creation succeeds on Termux even when xorriso fails.
+ */
+function writeNoCloudIso9660(outIso, filesMap) {
+  const SECTOR = 2048;
+  const both16 = (v) => {
+    const b = Buffer.alloc(4);
+    b.writeUInt16LE(v, 0);
+    b.writeUInt16BE(v, 2);
+    return b;
+  };
+  const both32 = (v) => {
+    const b = Buffer.alloc(8);
+    b.writeUInt32LE(v, 0);
+    b.writeUInt32BE(v, 4);
+    return b;
+  };
+  const padAscii = (s, len) => {
+    const b = Buffer.alloc(len, 0x20);
+    b.write(String(s).slice(0, len), 0, 'ascii');
+    return b;
+  };
+  const isoDate7 = () => {
+    const d = new Date();
+    return Buffer.from([
+      d.getUTCFullYear() - 1900,
+      d.getUTCMonth() + 1,
+      d.getUTCDate(),
+      d.getUTCHours(),
+      d.getUTCMinutes(),
+      d.getUTCSeconds(),
+      0,
+    ]);
+  };
+  const pvdDate17 = () => {
+    const d = new Date();
+    const p2 = (n) => String(n).padStart(2, '0');
+    const s = `${d.getUTCFullYear()}${p2(d.getUTCMonth() + 1)}${p2(d.getUTCDate())}${p2(d.getUTCHours())}${p2(d.getUTCMinutes())}${p2(d.getUTCSeconds())}00`;
+    const b = Buffer.alloc(17, 0);
+    b.write(s, 0, 'ascii');
+    return b;
+  };
+  const makeDirRecord = (extent, dataLen, flags, idBuf, suBuf = Buffer.alloc(0)) => {
+    const baseLen = 33 + idBuf.length + (idBuf.length % 2 === 0 ? 1 : 0);
+    let recLen = baseLen + suBuf.length;
+    if (recLen % 2 === 1) recLen += 1;
+    const r = Buffer.alloc(recLen, 0);
+    r.writeUInt8(recLen, 0);
+    r.writeUInt8(0, 1); // ext attr len
+    both32(extent).copy(r, 2);
+    both32(dataLen).copy(r, 10);
+    isoDate7().copy(r, 18);
+    r.writeUInt8(flags, 25);
+    r.writeUInt8(0, 26); // file unit size
+    r.writeUInt8(0, 27); // interleave
+    both16(1).copy(r, 28); // volume seq num
+    r.writeUInt8(idBuf.length, 32);
+    idBuf.copy(r, 33);
+    if (suBuf.length > 0) suBuf.copy(r, baseLen);
+    return r;
+  };
+
+  const entries = Object.entries(filesMap).map(([name, content]) => ({
+    name,
+    isoName: name.toUpperCase().replace(/[^A-Z0-9_]/g, '_') + ';1',
+    buf: Buffer.isBuffer(content) ? content : Buffer.from(String(content), 'utf8'),
+    extent: 0,
+  }));
+
+  let nextSector = 21;
+  for (const e of entries) {
+    e.extent = nextSector;
+    const sectors = Math.max(1, Math.ceil(e.buf.length / SECTOR));
+    nextSector += sectors;
+  }
+  const totalSectors = nextSector;
+
+  // Rock Ridge SP indicator on '.' entry enables lowercase NM parsing in Linux kernel isofs
+  const rrSp = Buffer.from([0x53, 0x50, 0x07, 0x01, 0xbe, 0xef, 0x00]);
+  const rootDot = makeDirRecord(20, SECTOR, 0x02, Buffer.from([0x00]), rrSp);
+  const rootDotDot = makeDirRecord(20, SECTOR, 0x02, Buffer.from([0x01]));
+  const rootSector = Buffer.alloc(SECTOR, 0);
+  let off = 0;
+  rootDot.copy(rootSector, off); off += rootDot.length;
+  rootDotDot.copy(rootSector, off); off += rootDotDot.length;
+  for (const e of entries) {
+    const nmBytes = Buffer.from(e.name, 'utf8');
+    const nm = Buffer.alloc(5 + nmBytes.length);
+    nm.write('NM', 0, 'ascii');
+    nm.writeUInt8(nm.length, 2);
+    nm.writeUInt8(1, 3); // version
+    nm.writeUInt8(0, 4); // flags
+    nmBytes.copy(nm, 5);
+    const rec = makeDirRecord(e.extent, e.buf.length, 0x00, Buffer.from(e.isoName, 'ascii'), nm);
+    if (off + rec.length > SECTOR) throw new Error('Seed ISO root directory exceeds 1 sector');
+    rec.copy(rootSector, off);
+    off += rec.length;
+  }
+
+  // Primary Volume Descriptor (sector 16)
+  const pvd = Buffer.alloc(SECTOR, 0);
+  pvd.writeUInt8(1, 0);
+  pvd.write('CD001', 1, 'ascii');
+  pvd.writeUInt8(1, 6);
+  padAscii('', 32).copy(pvd, 8);
+  padAscii('cidata', 32).copy(pvd, 40);
+  both32(totalSectors).copy(pvd, 80);
+  both16(1).copy(pvd, 120);
+  both16(1).copy(pvd, 124);
+  both16(SECTOR).copy(pvd, 128);
+  both32(10).copy(pvd, 132); // path table size
+  pvd.writeUInt32LE(18, 140); // Type L table
+  pvd.writeUInt32BE(19, 148); // Type M table
+  const pvdRoot = makeDirRecord(20, SECTOR, 0x02, Buffer.from([0x00]));
+  pvdRoot.subarray(0, 34).copy(pvd, 156);
+  padAscii('CIDATA', 128).copy(pvd, 190);
+  padAscii('MOONVM', 128).copy(pvd, 318);
+  padAscii('MOONVM', 128).copy(pvd, 446);
+  padAscii('MOONVM', 128).copy(pvd, 574);
+  const now17 = pvdDate17();
+  now17.copy(pvd, 813);
+  now17.copy(pvd, 830);
+  pvd.writeUInt8(1, 881); // file structure version
+
+  // Volume Descriptor Set Terminator (sector 17)
+  const vdTerm = Buffer.alloc(SECTOR, 0);
+  vdTerm.writeUInt8(255, 0);
+  vdTerm.write('CD001', 1, 'ascii');
+  vdTerm.writeUInt8(1, 6);
+
+  // Path tables (sectors 18 and 19)
+  const pathL = Buffer.alloc(SECTOR, 0);
+  pathL.writeUInt8(1, 0); pathL.writeUInt8(0, 1); pathL.writeUInt32LE(20, 2); pathL.writeUInt16LE(1, 6);
+  const pathM = Buffer.alloc(SECTOR, 0);
+  pathM.writeUInt8(1, 0); pathM.writeUInt8(0, 1); pathM.writeUInt32BE(20, 2); pathM.writeUInt16BE(1, 6);
+
+  const image = Buffer.alloc(totalSectors * SECTOR, 0);
+  pvd.copy(image, 16 * SECTOR);
+  vdTerm.copy(image, 17 * SECTOR);
+  pathL.copy(image, 18 * SECTOR);
+  pathM.copy(image, 19 * SECTOR);
+  rootSector.copy(image, 20 * SECTOR);
+  for (const e of entries) {
+    e.buf.copy(image, e.extent * SECTOR);
+  }
+  fs.mkdirSync(path.dirname(outIso), { recursive: true });
+  fs.rmSync(outIso, { force: true });
+  fs.writeFileSync(outIso, image);
+  return outIso;
+}
+
+function createNoCloudSeedIso(outIso, seedDir, filesMap, logWarn = () => {}, logInfo = () => {}) {
+  fs.mkdirSync(path.dirname(outIso), { recursive: true });
+  fs.rmSync(outIso, { force: true });
+  const isoTool = whichBinary('xorriso') || whichBinary('genisoimage') || whichBinary('mkisofs') || null;
+  if (isoTool) {
+    const isXorriso = path.basename(isoTool) === 'xorriso';
+    const attempts = isXorriso
+      ? [
+          ['-as', 'mkisofs', '-o', outIso, '-V', 'cidata', '-R', '-J', seedDir],
+          ['-as', 'mkisofs', '-o', outIso, '-V', 'cidata', '-R', seedDir],
+          ['-outdev', outIso, '-volid', 'cidata', '-joliet', 'off', '-rockridge', 'on', '-map', seedDir, '/'],
+        ]
+      : [
+          ['-output', outIso, '-volid', 'cidata', '-joliet', '-rock', seedDir],
+          ['-output', outIso, '-volid', 'cidata', '-rock', seedDir],
+        ];
+    for (const args of attempts) {
+      fs.rmSync(outIso, { force: true });
+      const res = spawnSync(isoTool, args, { encoding: 'utf8', timeout: 20000 });
+      if (res.status === 0 && fs.existsSync(outIso) && fs.statSync(outIso).size >= 32768) {
+        return outIso;
+      }
+      const stderrSnippet = String(res.stderr || res.error?.message || '').trim().split('\n').slice(-2).join(' | ');
+      logWarn(`${path.basename(isoTool)} attempt failed (${stderrSnippet || 'exit ' + res.status})`);
+    }
+  }
+  // Built-in pure-JS ISO-9660 + Rock Ridge fallback — zero external dependency!
+  writeNoCloudIso9660(outIso, filesMap);
+  logInfo(`Built cloud-init seed ISO (${path.basename(outIso)}) via built-in ISO-9660 writer.`);
+  return outIso;
 }
 
 function sendQmpCommand(port, executeCmd) {
@@ -846,12 +1037,13 @@ function buildCloudInitSeedIso(vmId, vmName, username = 'debian', password = nul
   fs.writeFileSync(path.join(seedDir, 'user-data'), userData, 'utf8');
   const outIso = path.join(DIRS.config, `cidata_${safeId(vmId)}.iso`);
   try {
-    if (isoTool.endsWith('xorriso')) {
-      execFileSync(isoTool, ['-as', 'mkisofs', '-output', outIso, '-volid', 'cidata', '-joliet', '-rock', seedDir], { stdio: 'ignore' });
-    } else {
-      execFileSync(isoTool, ['-output', outIso, '-volid', 'cidata', '-joliet', '-rock', seedDir], { stdio: 'ignore' });
-    }
-    return fs.existsSync(outIso) ? outIso : null;
+    return createNoCloudSeedIso(
+      outIso,
+      seedDir,
+      { 'meta-data': metaData, 'user-data': userData },
+      (m) => appendLog('WARN', m, vmId),
+      (m) => appendLog('INFO', m, vmId)
+    );
   } catch (err) {
     appendLog('WARN', `cloud-init seed generation skipped: ${err.message}`, vmId);
     return null;
@@ -981,7 +1173,7 @@ function buildQemuArgs(vm) {
     args.push('-boot', 'order=c');
   }
   if (vm.seedIsoPath && fs.existsSync(vm.seedIsoPath)) {
-    args.push('-drive', `file=${vm.seedIsoPath},media=cdrom,readonly=on,if=virtio`);
+    args.push('-drive', `file=${vm.seedIsoPath},format=raw,readonly=on,if=virtio`);
   }
 
   const fwd = vm.sshForwardPort ? `,hostfwd=tcp:127.0.0.1:${Number(vm.sshForwardPort)}-:22` : '';
@@ -1142,7 +1334,7 @@ const server = http.createServer(async (req, res) => {
 
   try {
     if (req.method === 'GET' && p === '/api/health') {
-      return sendJson(res, 200, { ok: true, server: 'moonvm-automation', version: '2.2.0', tokenRequired: true });
+      return sendJson(res, 200, { ok: true, server: 'moonvm-automation', version: '2.3.0', tokenRequired: true });
     }
 
     if (req.method === 'GET' && p === '/api/system') {
@@ -1706,9 +1898,45 @@ const server = http.createServer(async (req, res) => {
       return whichBinary('xorriso') || whichBinary('genisoimage') || whichBinary('mkisofs') || null;
     }
 
-    function buildDeployRootSeedIso(vmId, pubKey) {
-      const isoTool = findIsoTool();
-      if (!isoTool) throw new Error('xorriso/genisoimage/mkisofs is missing — cannot build cloud-init seed ISO.');
+    function detectComposePublishedPort(repoDir) {
+      const found = [];
+      const composeCandidates = ['docker-compose.yml', 'docker-compose.yaml', 'compose.yml', 'compose.yaml'];
+      for (const fn of composeCandidates) {
+        const full = path.join(repoDir, fn);
+        if (!fs.existsSync(full)) continue;
+        try {
+          const text = fs.readFileSync(full, 'utf8');
+          const matches = text.matchAll(/["']?(?:127\.0\.0\.1:|0\.0\.0\.0:)?(\d{2,5})\s*:\s*(\d{2,5})(?:\/tcp)?["']?/g);
+          for (const m of matches) {
+            const hostPort = Number(m[1]);
+            if (hostPort >= 80 && hostPort <= 65535 && !found.includes(hostPort)) {
+              found.push(hostPort);
+            }
+          }
+        } catch { /* ignore */ }
+      }
+      if (found.length === 0) {
+        const df = path.join(repoDir, 'Dockerfile');
+        if (fs.existsSync(df)) {
+          try {
+            const text = fs.readFileSync(df, 'utf8');
+            for (const m of text.matchAll(/^\s*EXPOSE\s+(.+)$/gim)) {
+              for (const tok of m[1].split(/\s+/)) {
+                const p = Number(tok.replace(/\/(tcp|udp)$/i, ''));
+                if (p >= 80 && p <= 65535 && !found.includes(p)) found.push(p);
+              }
+            }
+          } catch { /* ignore */ }
+        }
+      }
+      const preferred = [6080, 8080, 3000, 8000, 5000, 5173, 4173, 80];
+      for (const p of preferred) {
+        if (found.includes(p)) return p;
+      }
+      return found[0] || null;
+    }
+
+    function buildDeployRootSeedIso(vmId, pubKey, dep = null) {
       const seedDir = path.join(DIRS.tmp, `seed_deploy_${safeId(vmId)}`);
       fs.rmSync(seedDir, { recursive: true, force: true });
       fs.mkdirSync(seedDir, { recursive: true });
@@ -1720,7 +1948,7 @@ const server = http.createServer(async (req, res) => {
         'users:',
         '  - name: root',
         '    ssh_authorized_keys:',
-        `      - ${pubKey}`,
+        `      - "${pubKey.replace(/"/g, '')}"`,
         'package_update: true',
         'packages:',
         '  - docker.io',
@@ -1740,13 +1968,44 @@ const server = http.createServer(async (req, res) => {
       fs.writeFileSync(path.join(seedDir, 'meta-data'), metaData, 'utf8');
       fs.writeFileSync(path.join(seedDir, 'user-data'), userData, 'utf8');
       const outIso = path.join(DIRS.config, `cidata_deploy_${safeId(vmId)}.iso`);
-      if (isoTool.endsWith('xorriso')) {
-        execFileSync(isoTool, ['-as', 'mkisofs', '-output', outIso, '-volid', 'cidata', '-joliet', '-rock', seedDir], { stdio: 'ignore' });
-      } else {
-        execFileSync(isoTool, ['-output', outIso, '-volid', 'cidata', '-joliet', '-rock', seedDir], { stdio: 'ignore' });
+      try {
+        return createNoCloudSeedIso(
+          outIso,
+          seedDir,
+          { 'meta-data': metaData, 'user-data': userData },
+          (m) => { if (dep) appendDeployLog(dep, m, 'SYSTEM', 'WARN'); else appendLog('WARN', m, vmId); },
+          (m) => { if (dep) appendDeployLog(dep, m, 'SYSTEM', 'INFO'); else appendLog('INFO', m, vmId); }
+        );
+      } finally {
+        try { fs.rmSync(seedDir, { recursive: true, force: true }); } catch { /* ignore */ }
       }
-      try { fs.rmSync(seedDir, { recursive: true, force: true }); } catch { /* ignore */ }
-      return outIso;
+    }
+
+    async function ensureTermuxCloudflared(dep) {
+      let cfBin = whichBinary('cloudflared');
+      if (cfBin) return cfBin;
+      const isTermux = Boolean(process.env.TERMUX_VERSION) || fs.existsSync('/data/data/com.termux/files/usr');
+      if (!isTermux) return null;
+      const shellBin = whichBinary('bash') || whichBinary('sh') || '/bin/sh';
+      appendDeployLog(dep, 'Installing cloudflared inside Termux for TryCloudflare tunnel...', 'TUNNEL', 'INFO');
+      try {
+        await runHostShellStream(dep, shellBin, ['-c', 'pkg install -y cloudflared'], 'TUNNEL');
+      } catch {
+        // Fallback: direct GitHub release download to ~/MoonVM/bin/cloudflared
+        const cfArch = os.arch() === 'arm64' ? 'arm64' : 'amd64';
+        const binDir = path.join(ROOT_DIR, 'bin');
+        const dest = path.join(binDir, 'cloudflared');
+        try {
+          fs.mkdirSync(binDir, { recursive: true });
+          const url = `https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${cfArch}`;
+          await runHostShellStream(dep, whichBinary('curl') || 'curl', ['-fL', '--retry', '2', '-o', dest, url], 'TUNNEL');
+          fs.chmodSync(dest, 0o755);
+        } catch (err) {
+          appendDeployLog(dep, `Host cloudflared install failed (${err.message}); will try inside VM if available.`, 'TUNNEL', 'WARN');
+        }
+      }
+      cfBin = whichBinary('cloudflared');
+      return cfBin;
     }
 
     function runHostShellStream(dep, cmd, args, source = 'SYSTEM') {
@@ -1855,19 +2114,31 @@ const server = http.createServer(async (req, res) => {
       // Step 1: Ensure QEMU, qemu-img, xorriso, curl, openssh exist on Termux
       const needBins = ['qemu-img', 'curl', 'ssh', 'ssh-keygen'];
       const qemuBinName = arch === 'aarch64' ? 'qemu-system-aarch64' : 'qemu-system-x86_64';
-      if (isTermux && (needBins.some((b) => !whichBinary(b)) || !whichBinary(qemuBinName) || !findIsoTool())) {
-        appendDeployLog(dep, 'Installing QEMU + xorriso + openssh inside Termux...', 'SYSTEM', 'INFO');
+      if (isTermux && (needBins.some((b) => !whichBinary(b)) || !whichBinary(qemuBinName))) {
+        appendDeployLog(dep, 'Installing QEMU + openssh inside Termux...', 'SYSTEM', 'INFO');
         const qemuPkg = arch === 'aarch64' ? 'qemu-system-aarch64-headless' : 'qemu-system-x86-64-headless';
         const shellBin = whichBinary('bash') || whichBinary('sh') || '/bin/sh';
         await runHostShellStream(
           dep,
           shellBin,
-          ['-c', `pkg update -y || true; pkg install -y qemu-utils qemu-common ${qemuPkg} xorriso curl openssh`],
+          ['-c', `pkg update -y || true; pkg install -y qemu-utils qemu-common ${qemuPkg} xorriso curl openssh cloudflared || pkg install -y qemu-utils qemu-common ${qemuPkg} curl openssh`],
           'SYSTEM'
         );
       }
-      if (!findQemuBinary(arch) || !whichBinary('qemu-img') || !findIsoTool()) {
-        throw new Error(`Missing QEMU/qemu-img/xorriso for ${arch}. Cannot create real Docker root VM.`);
+      if (!findQemuBinary(arch) || !whichBinary('qemu-img')) {
+        throw new Error(`Missing QEMU/qemu-img for ${arch}. Cannot create real Docker root VM.`);
+      }
+      // Ensure UEFI firmware exists on ARM64 (required to boot debian-12-generic-arm64.qcow2)
+      if (arch === 'aarch64' && !findUefiFirmware(arch)) {
+        const fwDest = path.join(DIRS.config, 'edk2-aarch64-code.fd');
+        appendDeployLog(dep, 'Downloading ARM64 UEFI firmware (edk2-aarch64-code.fd)...', 'SYSTEM', 'INFO');
+        fs.mkdirSync(DIRS.config, { recursive: true });
+        await runHostShellStream(
+          dep,
+          whichBinary('curl') || 'curl',
+          ['-fL', '--retry', '3', '-o', fwDest, 'https://github.com/qemu/qemu/raw/master/pc-bios/edk2-aarch64-code.fd'],
+          'SYSTEM'
+        );
       }
 
       // Step 2: Generate dedicated SSH keypair (zero hardcoded password)
@@ -1891,7 +2162,7 @@ const server = http.createServer(async (req, res) => {
           appendDeployLog(dep, 'Creating 20G QCOW2 overlay disk for Docker root VM...', 'SYSTEM', 'INFO');
           await createOverlayDisk(basePath, overlayPath, 20);
         }
-        const seedIsoPath = buildDeployRootSeedIso('vm_deploy_root', pubKey);
+        const seedIsoPath = buildDeployRootSeedIso('vm_deploy_root', pubKey, dep);
         const availMb = Math.round(os.freemem() / 1048576);
         const ramMb = Math.max(1024, Math.min(3072, Math.floor(availMb * 0.55) || 1536));
         vm = {
@@ -1989,33 +2260,53 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    function launchExposure(dep, procEntry, port, cfToken, dockerBin, cfBin) {
+    function launchExposure(dep, procEntry, port, cfToken, dockerBin, cfBin, vm = null) {
       const mode = dep.tunnelMode;
       const redact = (s) => (cfToken ? String(s).replaceAll(cfToken, '[REDACTED]') : String(s));
       if (mode === 'TRY_CLOUDFLARE') {
-        if (!cfBin) {
-          dep.tunnelStatus = 'ERROR';
-          appendDeployLog(dep, 'cloudflared not found on host. Connect SSH & run Root Environment Setup to install cloudflared.', 'TUNNEL', 'ERROR');
-          return;
-        }
-        const tProc = spawn(cfBin, ['tunnel', '--no-autoupdate', '--url', `http://127.0.0.1:${port}`], { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
-        procEntry.tunnel = tProc;
-        dep.tunnelPid = tProc.pid;
-        dep.tunnelStatus = 'STARTING';
         const scanUrl = (d) => {
           const s = d.toString();
           const m = s.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/i);
           if (m && dep.publicUrl !== m[0]) {
             dep.publicUrl = m[0];
             dep.tunnelStatus = 'RUNNING';
+            appendDeployLog(dep, `[OK] TryCloudflare live URL: ${m[0]}`, 'TUNNEL', 'INFO');
             saveState();
+            broadcast({ type: 'deploy', deploy: dep });
           }
           appendDeployLog(dep, s, 'TUNNEL', 'INFO');
         };
-        tProc.stdout?.on('data', scanUrl);
-        tProc.stderr?.on('data', scanUrl);
-        tProc.unref();
-        appendDeployLog(dep, `Starting TryCloudflare quick tunnel for 127.0.0.1:${port}...`, 'TUNNEL', 'INFO');
+        if (cfBin) {
+          const tProc = spawn(cfBin, ['tunnel', '--no-autoupdate', '--url', `http://127.0.0.1:${port}`], { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+          procEntry.tunnel = tProc;
+          dep.tunnelPid = tProc.pid;
+          dep.tunnelStatus = 'STARTING';
+          tProc.stdout?.on('data', scanUrl);
+          tProc.stderr?.on('data', scanUrl);
+          tProc.unref();
+          appendDeployLog(dep, `Starting TryCloudflare quick tunnel for 127.0.0.1:${port}...`, 'TUNNEL', 'INFO');
+          return;
+        }
+        // Fallback: run cloudflared directly inside the Debian 12 root VM over SSH
+        if (vm && vm.pid && isPidAlive(vm.pid)) {
+          const sshBin = whichBinary('ssh');
+          const { priv } = getDeploySshKeyPaths();
+          if (sshBin && fs.existsSync(priv)) {
+            const remoteCmd = `ARCH=$(uname -m); CF_ARCH=arm64; [ "$ARCH" = "x86_64" ] && CF_ARCH=amd64; if ! command -v cloudflared >/dev/null 2>&1; then curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$CF_ARCH -o /usr/local/bin/cloudflared && chmod +x /usr/local/bin/cloudflared; fi; exec cloudflared tunnel --no-autoupdate --url http://127.0.0.1:${port}`;
+            const tProc = spawn(sshBin, ['-i', priv, '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null', '-o', 'LogLevel=ERROR', '-p', String(vm.sshForwardPort), 'root@127.0.0.1', remoteCmd], { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+            procEntry.tunnel = tProc;
+            dep.tunnelPid = tProc.pid;
+            dep.tunnelStatus = 'STARTING';
+            tProc.stdout?.on('data', scanUrl);
+            tProc.stderr?.on('data', scanUrl);
+            tProc.unref();
+            appendDeployLog(dep, `Starting TryCloudflare tunnel inside Debian 12 root VM for :${port}...`, 'TUNNEL', 'INFO');
+            return;
+          }
+        }
+        dep.tunnelStatus = 'ERROR';
+        appendDeployLog(dep, 'cloudflared not found on host or VM. Connect SSH & install cloudflared.', 'TUNNEL', 'ERROR');
+        return;
       } else if (mode === 'CLOUDFLARE_TOKEN') {
         if (!cfToken) {
           dep.tunnelStatus = 'ERROR';
@@ -2108,7 +2399,25 @@ const server = http.createServer(async (req, res) => {
           appendDeployLog(dep, `[VM root] $ docker build -t ${tag} .`, 'BUILD', 'INFO');
           await runVmSshScript(vm, `cd '${vmDir}' && docker build -t '${tag}' . && (docker rm -f '${tag}' 2>/dev/null || true) && docker run -d --name '${tag}' -p ${port}:${port} -e PORT=${port} '${tag}'`, dep, 'BUILD');
         }
-        const fwdProc = spawnVmSshForward(dep, vm, port);
+        // Detect actual published web port inside VM (e.g. 6080 for noVNC, 3000, 8080, etc.)
+        let activePort = port;
+        try {
+          const psPorts = await runVmSshScript(vm, `docker ps --format '{{.Ports}}'`, null, 'BUILD');
+          const mapped = [];
+          for (const m of psPorts.matchAll(/(?:0\.0\.0\.0|127\.0\.0\.1|\[::\]):(\d{2,5})->/g)) {
+            const pNum = Number(m[1]);
+            if (pNum >= 80 && pNum <= 65535 && !mapped.includes(pNum)) mapped.push(pNum);
+          }
+          if (mapped.length > 0 && !mapped.includes(activePort)) {
+            const preferred = [6080, 8080, 3000, 8000, 5000, 5173, 80];
+            activePort = preferred.find((p) => mapped.includes(p)) || mapped[0];
+            appendDeployLog(dep, `Auto-switched exposed port from :${port} to live Docker port :${activePort}`, 'SYSTEM', 'INFO');
+          }
+        } catch { /* keep configured port */ }
+        dep.port = activePort;
+        dep.localUrl = `http://127.0.0.1:${activePort}`;
+        dep.lanUrl = `http://${getLanIp()}:${activePort}`;
+        const fwdProc = spawnVmSshForward(dep, vm, activePort);
         dep.pid = fwdProc?.pid || vm.pid;
         dep.status = 'RUNNING';
         dep.error = null;
@@ -2116,7 +2425,11 @@ const server = http.createServer(async (req, res) => {
         const procEntry = { app: fwdProc, tunnel: null };
         runningDeploys.set(dep.id, procEntry);
         appendDeployLog(dep, `[OK] Docker container running inside real root Debian 12 VM → ${dep.localUrl} (LAN: ${dep.lanUrl})`, 'RUNTIME', 'INFO');
-        launchExposure(dep, procEntry, port, cfToken, null, cfBin);
+        let resolvedCf = cfBin;
+        if (dep.tunnelMode === 'TRY_CLOUDFLARE' && !resolvedCf) {
+          resolvedCf = await ensureTermuxCloudflared(dep);
+        }
+        launchExposure(dep, procEntry, activePort, cfToken, null, resolvedCf, vm);
         saveState();
         broadcast({ type: 'deploy', deploy: dep });
         return;
@@ -2210,7 +2523,11 @@ const server = http.createServer(async (req, res) => {
       runningDeploys.set(dep.id, procEntry);
       appendDeployLog(dep, `[OK] Running on ${dep.localUrl} (LAN: ${dep.lanUrl}) [${dep.effectiveRuntime}]`, 'RUNTIME', 'INFO');
 
-      launchExposure(dep, procEntry, port, cfToken, dockerBin, cfBin);
+      let resolvedCf = cfBin;
+      if (dep.tunnelMode === 'TRY_CLOUDFLARE' && !resolvedCf) {
+        resolvedCf = await ensureTermuxCloudflared(dep);
+      }
+      launchExposure(dep, procEntry, port, cfToken, dockerBin, resolvedCf);
       saveState();
       broadcast({ type: 'deploy', deploy: dep });
     }
@@ -2328,6 +2645,15 @@ const server = http.createServer(async (req, res) => {
 
           const finalType = requestedType === 'AUTO' ? detectDeployType(repoDir) : requestedType;
           dep.type = finalType;
+          if ((finalType === 'DOCKER' || finalType === 'DOCKER_COMPOSE') && dep.port === 8080) {
+            const detectedPort = detectComposePublishedPort(repoDir);
+            if (detectedPort && detectedPort !== dep.port) {
+              dep.port = detectedPort;
+              dep.localUrl = `http://127.0.0.1:${detectedPort}`;
+              dep.lanUrl = `http://${getLanIp()}:${detectedPort}`;
+              appendDeployLog(dep, `Auto-detected project port :${detectedPort} from compose/Dockerfile.`, 'SYSTEM', 'INFO');
+            }
+          }
           if (runtimeMode === 'AUTO_DETECT') {
             if ((finalType === 'DOCKER' || finalType === 'DOCKER_COMPOSE') && !whichBinary('docker')) {
               dep.effectiveRuntime = 'QEMU_DEBIAN_ROOT';

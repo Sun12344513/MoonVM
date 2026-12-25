@@ -181,7 +181,7 @@ fun DeployScreen(
         var projectType by remember { mutableStateOf("AUTO") }
         var runtimeMode by remember { mutableStateOf("AUTO_DETECT") }
         var portText by remember { mutableStateOf("8080") }
-        var tunnelMode by remember { mutableStateOf("LOCAL") }
+        var tunnelMode by remember { mutableStateOf("TRY_CLOUDFLARE") }
         var cfToken by remember { mutableStateOf("") }
         var customUpScript by remember {
             mutableStateOf("cloudflared tunnel --no-autoupdate \\\n  --url http://127.0.0.1:\$PORT")

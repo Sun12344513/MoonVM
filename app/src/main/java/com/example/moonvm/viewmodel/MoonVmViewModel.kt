@@ -2475,6 +2475,6 @@ class MoonVmViewModel(
     }
 
     companion object {
-        const val REQUIRED_SERVER_VERSION = "2.2.0"
+        const val REQUIRED_SERVER_VERSION = "2.3.0"
     }
 }
