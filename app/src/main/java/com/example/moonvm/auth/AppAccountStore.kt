@@ -18,7 +18,7 @@ enum class AppAuthProvider {
 data class AppUserAccount(
     val uid: String,
     val username: String,
-    val email: String,
+    val email: String = "",
     val provider: AppAuthProvider,
     val passwordHash: String = "",
     val passwordSalt: String = "",
@@ -33,13 +33,10 @@ data class AppSession(
 )
 
 /**
- * Local persistent app account registry enabling:
- * - Sign Up with OTP verification before creating the account
- * - Sign In with Email OR Username
- * - Forgot Account / Password recovery (Email -> OTP -> Reset)
- * - One-time Username setup for Google Sign-In (never asked again once saved)
- *
- * Passwords are stored strictly as salted SHA-256 hashes (never plaintext).
+ * MoonVM app account store.
+ * - Cloud sign-in uses Firebase Google Sign-In (Credential Manager) and asks for a username only once.
+ * - Local app accounts require: Username (3..20 chars), Email (valid & unique), and Password (min 6 chars),
+ *   stored strictly as a salted SHA-256 hash.
  */
 class AppAccountStore(context: Context) {
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -60,46 +57,50 @@ class AppAccountStore(context: Context) {
 
     fun isEmailTaken(email: String, excludeUid: String? = null): Boolean {
         val clean = email.trim()
+        if (clean.isEmpty()) return false
         return _accounts.value.any {
             it.uid != excludeUid && it.email.equals(clean, ignoreCase = true)
         }
     }
 
-    fun findByEmail(email: String): AppUserAccount? {
-        val clean = email.trim()
-        return _accounts.value.firstOrNull { it.email.equals(clean, ignoreCase = true) }
-    }
-
     fun findByIdentifier(identifier: String): AppUserAccount? {
         val clean = identifier.trim()
         return _accounts.value.firstOrNull {
-            it.email.equals(clean, ignoreCase = true) || it.username.equals(clean, ignoreCase = true)
+            it.username.equals(clean, ignoreCase = true) ||
+                (it.email.isNotBlank() && it.email.equals(clean, ignoreCase = true))
         }
     }
 
-    fun validateRegistrationDraft(username: String, email: String, password: String): String? {
-        val userCheck = AccountValidator.validateUsername(username)
-        if (!userCheck.valid) return userCheck.error ?: "Invalid username"
-        val emailErr = AccountValidator.validateEmail(email)
-        if (emailErr != null) return emailErr
-        if (password.length < 6) return "Password must be at least 6 characters."
-        if (isUsernameTaken(username)) return "Username '${username.trim()}' is already taken."
-        if (isEmailTaken(email)) return "Email '${email.trim()}' is already registered."
-        return null
-    }
+    fun generateEmailOtp(): String = (rng.nextInt(900_000) + 100_000).toString()
 
-    /** Creates the verified account (call ONLY after OTP passes) and signs the user in immediately. */
-    fun registerAfterOtp(username: String, email: String, password: String): Result<AppSession> {
-        val err = validateRegistrationDraft(username, email, password)
-        if (err != null) return Result.failure(IllegalArgumentException(err))
+    /** Creates a local app account. Username (3..20), Email, and Password (min 6) are all REQUIRED. */
+    fun registerLocal(username: String, email: String, password: String): Result<AppSession> {
+        val cleanUser = username.trim()
+        val cleanEmail = email.trim()
+        val uCheck = AccountValidator.validateUsername(cleanUser)
+        if (!uCheck.valid) return Result.failure(IllegalArgumentException(uCheck.error ?: "Invalid username"))
+        if (isUsernameTaken(cleanUser)) {
+            return Result.failure(IllegalArgumentException("Username '$cleanUser' is already taken."))
+        }
+        val eErr = AccountValidator.validateEmail(cleanEmail)
+        if (eErr != null) return Result.failure(IllegalArgumentException(eErr))
+        if (isEmailTaken(cleanEmail)) {
+            return Result.failure(IllegalArgumentException("Email '$cleanEmail' is already registered."))
+        }
+        if (password.isBlank()) {
+            return Result.failure(IllegalArgumentException("Password is required."))
+        }
+        if (password.length < 6) {
+            return Result.failure(IllegalArgumentException("Password must be at least 6 characters."))
+        }
 
-        val saltBytes = ByteArray(16).also { rng.nextBytes(it) }
-        val salt = Base64.encodeToString(saltBytes, Base64.NO_WRAP)
+        val salt = Base64.encodeToString(ByteArray(16).also { rng.nextBytes(it) }, Base64.NO_WRAP)
         val hash = hashPassword(password, salt)
+
         val account = AppUserAccount(
             uid = "local_" + UUID.randomUUID().toString().take(12),
-            username = username.trim(),
-            email = email.trim(),
+            username = cleanUser,
+            email = cleanEmail,
             provider = AppAuthProvider.LOCAL,
             passwordHash = hash,
             passwordSalt = salt
@@ -113,16 +114,19 @@ class AppAccountStore(context: Context) {
         return Result.success(session)
     }
 
-    /** Authenticates by either Email OR Username. */
-    fun signIn(identifier: String, password: String): Result<AppSession> {
+    /** Signs into a local app account by username OR email. Password is always required. */
+    fun signInLocal(identifier: String, password: String): Result<AppSession> {
         val clean = identifier.trim()
-        if (clean.isEmpty()) return Result.failure(IllegalArgumentException("Enter your email or username."))
+        if (clean.isEmpty()) return Result.failure(IllegalArgumentException("Enter your username or email."))
         if (password.isEmpty()) return Result.failure(IllegalArgumentException("Enter your password."))
 
         val acc = findByIdentifier(clean)
             ?: return Result.failure(IllegalArgumentException("Account not found."))
         if (acc.provider == AppAuthProvider.GOOGLE) {
-            return Result.failure(IllegalArgumentException("This account uses Sign in with Google."))
+            return Result.failure(IllegalArgumentException("Use Sign in with Google for this account."))
+        }
+        if (acc.passwordHash.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Please register a new account with a password."))
         }
         if (hashPassword(password, acc.passwordSalt) != acc.passwordHash) {
             return Result.failure(IllegalArgumentException("Incorrect password."))
@@ -132,34 +136,72 @@ class AppAccountStore(context: Context) {
         return Result.success(session)
     }
 
-    /** Resets password and optionally updates username after OTP verification. */
-    fun recoverAndReset(email: String, newUsername: String?, newPassword: String): Result<AppSession> {
-        val acc = findByEmail(email)
-            ?: return Result.failure(IllegalArgumentException("No account found for this email."))
+    fun updateUsername(uid: String, newUsername: String): Result<AppSession> {
+        val cleanUser = newUsername.trim()
+        val check = AccountValidator.validateUsername(cleanUser)
+        if (!check.valid) return Result.failure(IllegalArgumentException(check.error ?: "Invalid username"))
+        if (isUsernameTaken(cleanUser, excludeUid = uid)) {
+            return Result.failure(IllegalArgumentException("Username '$cleanUser' is already taken."))
+        }
+        val existing = _accounts.value.firstOrNull { it.uid == uid }
+        if (existing != null) {
+            val updated = existing.copy(username = cleanUser)
+            val next = _accounts.value.map { if (it.uid == uid) updated else it }
+            saveAccounts(next)
+            _accounts.value = next
+            if (existing.provider == AppAuthProvider.GOOGLE) {
+                prefs.edit().putString("google_user_$uid", cleanUser).apply()
+            }
+            val session = AppSession(updated.uid, updated.username, updated.email, updated.provider)
+            if (_activeSession.value?.uid == uid) setSession(session)
+            return Result.success(session)
+        } else {
+            // Google user without local record yet
+            prefs.edit().putString("google_user_$uid", cleanUser).apply()
+            val cur = _activeSession.value
+            val session = AppSession(uid, cleanUser, cur?.email.orEmpty(), AppAuthProvider.GOOGLE)
+            setSession(session)
+            return Result.success(session)
+        }
+    }
+
+    fun updatePassword(uid: String, currentPassword: String, newPassword: String): Result<Unit> {
+        val acc = _accounts.value.firstOrNull { it.uid == uid }
+            ?: return Result.failure(IllegalArgumentException("Account not found."))
         if (acc.provider == AppAuthProvider.GOOGLE) {
-            return Result.failure(IllegalArgumentException("Google accounts are managed via Sign in with Google."))
+            return Result.failure(IllegalArgumentException("Manage password in your Google account."))
+        }
+        if (acc.passwordHash.isNotEmpty() && hashPassword(currentPassword, acc.passwordSalt) != acc.passwordHash) {
+            return Result.failure(IllegalArgumentException("Current password is incorrect."))
         }
         if (newPassword.length < 6) {
             return Result.failure(IllegalArgumentException("New password must be at least 6 characters."))
         }
-        val finalUsername = newUsername?.trim().takeUnless { it.isNullOrEmpty() } ?: acc.username
-        val uCheck = AccountValidator.validateUsername(finalUsername)
-        if (!uCheck.valid) return Result.failure(IllegalArgumentException(uCheck.error ?: "Invalid username"))
-        if (isUsernameTaken(finalUsername, excludeUid = acc.uid)) {
-            return Result.failure(IllegalArgumentException("Username '$finalUsername' is already taken."))
-        }
-
-        val saltBytes = ByteArray(16).also { rng.nextBytes(it) }
-        val salt = Base64.encodeToString(saltBytes, Base64.NO_WRAP)
+        val salt = Base64.encodeToString(ByteArray(16).also { rng.nextBytes(it) }, Base64.NO_WRAP)
         val hash = hashPassword(newPassword, salt)
-        val updated = acc.copy(username = finalUsername, passwordHash = hash, passwordSalt = salt)
-
-        val next = _accounts.value.map { if (it.uid == acc.uid) updated else it }
+        val next = _accounts.value.map {
+            if (it.uid == uid) it.copy(passwordHash = hash, passwordSalt = salt) else it
+        }
         saveAccounts(next)
         _accounts.value = next
+        return Result.success(Unit)
+    }
 
-        val session = AppSession(updated.uid, updated.username, updated.email, AppAuthProvider.LOCAL)
-        setSession(session)
+    fun updateEmail(uid: String, newEmail: String): Result<AppSession> {
+        val cleanEmail = newEmail.trim()
+        val eErr = AccountValidator.validateEmail(cleanEmail)
+        if (eErr != null) return Result.failure(IllegalArgumentException(eErr))
+        if (isEmailTaken(cleanEmail, excludeUid = uid)) {
+            return Result.failure(IllegalArgumentException("Email '$cleanEmail' is already registered."))
+        }
+        val acc = _accounts.value.firstOrNull { it.uid == uid }
+            ?: return Result.failure(IllegalArgumentException("Account not found."))
+        val updated = acc.copy(email = cleanEmail)
+        val next = _accounts.value.map { if (it.uid == uid) updated else it }
+        saveAccounts(next)
+        _accounts.value = next
+        val session = AppSession(updated.uid, updated.username, updated.email, updated.provider)
+        if (_activeSession.value?.uid == uid) setSession(session)
         return Result.success(session)
     }
 

@@ -22,6 +22,9 @@ import com.example.moonvm.backend.NativeRuntimeReport
 import com.example.moonvm.data.MoonVmRepository
 import com.example.moonvm.error.AppErrorRecord
 import com.example.moonvm.error.ErrorManager
+import com.example.moonvm.localapi.DeployEnvInfo
+import com.example.moonvm.localapi.DeployExecResult
+import com.example.moonvm.localapi.DeployRecord
 import com.example.moonvm.localapi.LocalAutomationClient
 import com.example.moonvm.localapi.LocalIsoRecord
 import com.example.moonvm.localapi.LocalServerStatus
@@ -38,6 +41,8 @@ import com.example.moonvm.localvm.InAppImageFile
 import com.example.moonvm.localvm.InAppImageStore
 import com.example.moonvm.localvm.InAppVm
 import com.example.moonvm.localvm.InAppVmStore
+import com.example.moonvm.localvm.SelfHostSite
+import com.example.moonvm.localvm.SelfHostedWebServer
 import com.example.moonvm.service.MoonVmKeepAliveService
 import com.example.moonvm.model.AdapterType
 import com.example.moonvm.model.AuthMethod
@@ -102,6 +107,7 @@ class MoonVmViewModel(
     val accountManager = LocalAccountManager(appContext)
     val inAppVmStore = InAppVmStore(appContext)
     val inAppImageStore = InAppImageStore(appContext)
+    val selfHostedWebServer = SelfHostedWebServer(appContext)
     private var inAppDownloadJob: Job? = null
     val automationEngine = AutomationEngine()
     val errorManager = ErrorManager()
@@ -144,6 +150,9 @@ class MoonVmViewModel(
     val inAppVms: StateFlow<List<InAppVm>> = inAppVmStore.vms
     val inAppImages: StateFlow<List<InAppImageFile>> = inAppImageStore.images
     val inAppDownloadState: StateFlow<InAppDownloadState> = inAppImageStore.downloadState
+    val selfHostSites: StateFlow<List<SelfHostSite>> = selfHostedWebServer.sites
+    private val _vmDeployRootMap = MutableStateFlow<Map<String, Boolean>>(emptyMap())
+    val vmDeployRootMap: StateFlow<Map<String, Boolean>> = _vmDeployRootMap.asStateFlow()
 
     private val _backgroundEnabled = MutableStateFlow(localPrefs.getBoolean("bg_service_enabled", false))
     val backgroundEnabled: StateFlow<Boolean> = _backgroundEnabled.asStateFlow()
@@ -165,6 +174,15 @@ class MoonVmViewModel(
 
     private val _isProbing = MutableStateFlow(false)
     val isProbing: StateFlow<Boolean> = _isProbing.asStateFlow()
+
+    private val _deploys = MutableStateFlow<List<DeployRecord>>(emptyList())
+    val deploys: StateFlow<List<DeployRecord>> = _deploys.asStateFlow()
+
+    private val _deployEnv = MutableStateFlow(DeployEnvInfo())
+    val deployEnv: StateFlow<DeployEnvInfo> = _deployEnv.asStateFlow()
+
+    private val _deployBusy = MutableStateFlow(false)
+    val deployBusy: StateFlow<Boolean> = _deployBusy.asStateFlow()
 
     private val _processes = MutableStateFlow<List<ManagedProcess>>(emptyList())
     val processes: StateFlow<List<ManagedProcess>> = _processes.asStateFlow()
@@ -2102,6 +2120,7 @@ class MoonVmViewModel(
     /** Stops all MoonVM VMs, Termux server/QEMU/PulseAudio, background service, and triggers app exit. */
     fun killAllAndPrepareExit(host: HostProfile?, onReadyToExit: () -> Unit) {
         viewModelScope.launch {
+            runCatching { selfHostedWebServer.stopAll() }
             runCatching { inAppVmStore.stopAll() }
             runCatching { audioPlayer.disconnect("Stopped") }
             runCatching { rfbClient.disconnect() }
@@ -2120,8 +2139,138 @@ class MoonVmViewModel(
         }
     }
 
+    fun isVmDeployRootEnabled(vmId: String): Boolean {
+        val key = vmId.ifBlank { "host" }
+        return _vmDeployRootMap.value[key] ?: localPrefs.getBoolean("deploy_root_vm_$key", true)
+    }
+
+    fun setVmDeployRoot(vmId: String, enabled: Boolean) {
+        val key = vmId.ifBlank { "host" }
+        localPrefs.edit().putBoolean("deploy_root_vm_$key", enabled).apply()
+        _vmDeployRootMap.value = _vmDeployRootMap.value + (key to enabled)
+    }
+
+    fun deploySelfHostStatic(
+        repoUrl: String,
+        branch: String,
+        port: Int,
+        targetVmId: String,
+        targetVmName: String
+    ) {
+        selfHostedWebServer.deployGitHubStatic(repoUrl, branch, port, targetVmId, targetVmName)
+            .onSuccess { notify("In-App Deploy started: ${it.name} (:${it.port})") }
+            .onFailure { notify("In-App Deploy failed: ${it.message}") }
+    }
+
+    fun startSelfHostSite(id: String) {
+        selfHostedWebServer.startSite(id)
+    }
+
+    fun stopSelfHostSite(id: String) {
+        selfHostedWebServer.stopSite(id)
+        notify("Stopped in-app site")
+    }
+
+    fun deleteSelfHostSite(id: String) {
+        selfHostedWebServer.deleteSite(id)
+        notify("Deleted in-app site")
+    }
+
+    fun getDeviceLanIp(): String = selfHostedWebServer.getDeviceLanIp()
+
+    fun refreshDeploys() {
+        viewModelScope.launch {
+            localApi.listDeploys()
+                .onSuccess { (list, env) ->
+                    _deploys.value = list
+                    _deployEnv.value = env
+                }
+        }
+    }
+
+    fun startDeploy(
+        repoUrl: String,
+        branch: String,
+        type: String,
+        port: Int,
+        tunnelMode: String,
+        cloudflareToken: String,
+        runAsRoot: Boolean,
+        commands: List<String>,
+        targetVmId: String = "host",
+        targetVmName: String = "Host"
+    ) {
+        viewModelScope.launch {
+            _deployBusy.value = true
+            setVmDeployRoot(targetVmId, runAsRoot)
+            val res = localApi.startDeploy(
+                repoUrl, branch, type, port, tunnelMode, cloudflareToken,
+                runAsRoot, commands, targetVmId, targetVmName
+            )
+            _deployBusy.value = false
+            res.onSuccess { dep ->
+                _deploys.value = listOf(dep) + _deploys.value.filterNot { it.id == dep.id }
+                addLog(LogCategory.SYSTEM, LogLevel.INFO, "Deploy started: ${dep.name} on $targetVmName (root=$runAsRoot)")
+                notify("Deploying ${dep.name}...")
+                refreshDeploys()
+            }.onFailure { err ->
+                addLog(LogCategory.SYSTEM, LogLevel.ERROR, "Deploy failed: ${err.message}")
+                notify("Deploy failed: ${err.message}")
+            }
+        }
+    }
+
+    fun setDeployRoot(id: String, runAsRoot: Boolean) {
+        viewModelScope.launch {
+            localApi.setDeployRoot(id, runAsRoot)
+                .onSuccess { dep ->
+                    _deploys.value = _deploys.value.map { if (it.id == dep.id) dep else it }
+                    setVmDeployRoot(dep.targetVmId, runAsRoot)
+                    notify("Root on ${dep.targetVmName}: ${if (runAsRoot) "ON" else "OFF"}")
+                }
+                .onFailure { notify("Failed to update root: ${it.message}") }
+        }
+    }
+
+    fun execDeployCommand(
+        id: String,
+        command: String,
+        runAsRoot: Boolean,
+        terminalName: String,
+        onResult: (Result<DeployExecResult>) -> Unit
+    ) {
+        viewModelScope.launch {
+            val res = localApi.execDeployCommand(id, command, runAsRoot, terminalName)
+            onResult(res)
+            refreshDeploys()
+        }
+    }
+
+    fun stopDeploy(id: String) {
+        viewModelScope.launch {
+            localApi.stopDeploy(id)
+                .onSuccess { dep ->
+                    _deploys.value = _deploys.value.map { if (it.id == dep.id) dep else it }
+                    notify("Stopped ${dep.name}")
+                }
+                .onFailure { notify("Stop failed: ${it.message}") }
+        }
+    }
+
+    fun deleteDeploy(id: String) {
+        viewModelScope.launch {
+            localApi.deleteDeploy(id)
+                .onSuccess {
+                    _deploys.value = _deploys.value.filterNot { it.id == id }
+                    notify("Deleted deployment")
+                }
+                .onFailure { notify("Delete failed: ${it.message}") }
+        }
+    }
+
     override fun onCleared() {
         autoSetupJob?.cancel()
+        selfHostedWebServer.stopAll()
         audioPlayer.disconnect()
         localApi.close()
         sshManager.closeAll()

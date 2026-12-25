@@ -81,14 +81,14 @@ fun CreateInAppVmDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Create In-App VM (No Termux)") },
+        title = { Text("Create Local Workspace (Storage Profile)") },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
-                    "Stored inside MoonVM app storage (filesDir). Uninstalling the app or clearing app data deletes this VM and its files.",
+                    "Note: Native libqemu*.so binaries are not bundled in this APK, so this creates an app-private storage workspace (filesDir) only — NOT a booted OS kernel. Use Termux or an External Linux host to boot real QEMU VMs.",
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary
                 )
@@ -156,7 +156,7 @@ fun CreateInAppVmDialog(
                     )
                     onDismiss()
                 }
-            ) { Text("Create In-App VM") }
+            ) { Text("Create Workspace") }
         },
         dismissButton = {
             TextButton(onClick = onDismiss, modifier = Modifier.height(48.dp)) { Text("Cancel") }
@@ -179,8 +179,10 @@ fun InAppVmConsoleDialog(
     var commandInput by remember { mutableStateOf("") }
     val lines = remember(vm.id) {
         mutableStateListOf(
-            "Booted ${vm.name} (${vm.osPreset}, ${vm.architecture}) — In-App Storage (No Termux)",
-            "Type 'help' for commands, 'users' to list accounts, 'su root' to switch user."
+            "[Workspace Storage Only — NOT a real QEMU/kernel boot]",
+            "Profile: ${vm.name} (${vm.osPreset}, ${vm.architecture})",
+            "Real OS execution requires native libqemu*.so (not bundled) or optional Termux / Linux SSH host.",
+            "Type 'help' for local file/user commands."
         )
     }
     val scroll = rememberScrollState()
@@ -220,7 +222,7 @@ fun InAppVmConsoleDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    "In-App Sandboxed Shell • No Termux • User: $currentUser",
+                    "Local filesDir Workspace (No Kernel/QEMU) • Active Profile: $currentUser",
                     style = MaterialTheme.typography.labelSmall,
                     color = TextMuted
                 )

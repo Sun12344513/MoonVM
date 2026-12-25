@@ -113,6 +113,49 @@ data class RemoteApiFile(
     val modifiedMs: Long
 )
 
+data class DeployEnvInfo(
+    val lanIp: String = "127.0.0.1",
+    val isRoot: Boolean = false,
+    val hasSudo: Boolean = false,
+    val hasGit: Boolean = false,
+    val hasNode: Boolean = false,
+    val hasNpm: Boolean = false,
+    val hasPython: Boolean = false,
+    val hasDocker: Boolean = false,
+    val hasCloudflared: Boolean = false
+)
+
+data class DeployRecord(
+    val id: String,
+    val name: String,
+    val repoUrl: String,
+    val branch: String,
+    val dir: String,
+    val type: String,
+    val port: Int,
+    val runAsRoot: Boolean,
+    val targetVmId: String = "host",
+    val targetVmName: String = "Host",
+    val customSteps: List<String> = emptyList(),
+    val tunnelMode: String,
+    val localUrl: String,
+    val lanUrl: String,
+    val publicUrl: String?,
+    val status: String,
+    val tunnelStatus: String,
+    val pid: Int?,
+    val logs: List<String> = emptyList(),
+    val error: String? = null
+)
+
+data class DeployExecResult(
+    val ok: Boolean,
+    val exitCode: Int,
+    val output: String,
+    val command: String,
+    val terminalName: String
+)
+
 /**
  * Real OkHttp REST + WebSocket client for the MoonVM Local Automation Server (127.0.0.1:7788).
  */
@@ -492,6 +535,96 @@ class LocalAutomationClient {
         }
     }
 
+    suspend fun listDeploys(): Result<Pair<List<DeployRecord>, DeployEnvInfo>> = withContext(Dispatchers.IO) {
+        try {
+            client.newCall(authRequest("/api/deploys")).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    val err = runCatching { JSONObject(raw).optString("error") }.getOrNull().orEmpty()
+                    return@withContext Result.failure(IllegalStateException(err.ifBlank { "HTTP ${resp.code}" }))
+                }
+                val json = JSONObject(raw)
+                val arr = json.optJSONArray("deploys") ?: JSONArray()
+                val list = (0 until arr.length()).map { i -> parseDeploy(arr.getJSONObject(i)) }
+                val e = json.optJSONObject("env") ?: JSONObject()
+                val env = DeployEnvInfo(
+                    lanIp = e.optString("lanIp", "127.0.0.1"),
+                    isRoot = e.optBoolean("isRoot", false),
+                    hasSudo = e.optBoolean("hasSudo", false),
+                    hasGit = e.optBoolean("hasGit", false),
+                    hasNode = e.optBoolean("hasNode", false),
+                    hasNpm = e.optBoolean("hasNpm", false),
+                    hasPython = e.optBoolean("hasPython", false),
+                    hasDocker = e.optBoolean("hasDocker", false),
+                    hasCloudflared = e.optBoolean("hasCloudflared", false)
+                )
+                Result.success(list to env)
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun startDeploy(
+        repoUrl: String,
+        branch: String,
+        type: String,
+        port: Int,
+        tunnelMode: String,
+        cloudflareToken: String,
+        runAsRoot: Boolean,
+        commands: List<String>,
+        targetVmId: String = "host",
+        targetVmName: String = "Host"
+    ): Result<DeployRecord> {
+        val payload = JSONObject()
+            .put("repoUrl", repoUrl.trim())
+            .put("branch", branch.trim())
+            .put("type", type)
+            .put("port", port)
+            .put("tunnelMode", tunnelMode)
+            .put("cloudflareToken", cloudflareToken.trim())
+            .put("runAsRoot", runAsRoot)
+            .put("targetVmId", targetVmId)
+            .put("targetVmName", targetVmName)
+            .put("commands", JSONArray(commands.filter { it.isNotBlank() }))
+        return postAction("/api/deploys/start", payload).map { json ->
+            parseDeploy(json.getJSONObject("deploy"))
+        }
+    }
+
+    suspend fun execDeployCommand(
+        id: String,
+        command: String,
+        runAsRoot: Boolean,
+        terminalName: String
+    ): Result<DeployExecResult> {
+        val payload = JSONObject()
+            .put("id", id)
+            .put("command", command)
+            .put("runAsRoot", runAsRoot)
+            .put("terminalName", terminalName)
+        return postAction("/api/deploys/exec", payload).map { json ->
+            DeployExecResult(
+                ok = json.optBoolean("ok", false),
+                exitCode = json.optInt("exitCode", -1),
+                output = json.optString("output"),
+                command = json.optString("command", command),
+                terminalName = json.optString("terminalName", terminalName)
+            )
+        }
+    }
+
+    suspend fun stopDeploy(id: String): Result<DeployRecord> =
+        postAction("/api/deploys/stop", JSONObject().put("id", id)).map { parseDeploy(it.getJSONObject("deploy")) }
+
+    suspend fun setDeployRoot(id: String, runAsRoot: Boolean): Result<DeployRecord> =
+        postAction("/api/deploys/root", JSONObject().put("id", id).put("runAsRoot", runAsRoot))
+            .map { parseDeploy(it.getJSONObject("deploy")) }
+
+    suspend fun deleteDeploy(id: String): Result<Unit> =
+        postAction("/api/deploys/delete", JSONObject().put("id", id)).map { }
+
     private suspend fun postAction(path: String, payload: JSONObject): Result<JSONObject> = withContext(Dispatchers.IO) {
         try {
             client.newCall(authRequest(path, method = "POST", body = payload)).execute().use { resp ->
@@ -589,4 +722,31 @@ class LocalAutomationClient {
         error = o.optString("error").takeIf { it.isNotBlank() && it != "null" },
         startedAt = o.optString("startedAt")
     )
+
+    private fun parseDeploy(o: JSONObject): DeployRecord {
+        val stepsArr = o.optJSONArray("customSteps") ?: JSONArray()
+        val logsArr = o.optJSONArray("logs") ?: JSONArray()
+        return DeployRecord(
+            id = o.optString("id"),
+            name = o.optString("name"),
+            repoUrl = o.optString("repoUrl"),
+            branch = o.optString("branch", "default"),
+            dir = o.optString("dir"),
+            type = o.optString("type", "AUTO"),
+            port = o.optInt("port", 8080),
+            runAsRoot = o.optBoolean("runAsRoot", true),
+            targetVmId = o.optString("targetVmId", "host").ifBlank { "host" },
+            targetVmName = o.optString("targetVmName", "Host").ifBlank { "Host" },
+            customSteps = (0 until stepsArr.length()).map { stepsArr.optString(it) },
+            tunnelMode = o.optString("tunnelMode", "LOCAL"),
+            localUrl = o.optString("localUrl", "http://127.0.0.1:8080"),
+            lanUrl = o.optString("lanUrl", "http://127.0.0.1:8080"),
+            publicUrl = o.optString("publicUrl").takeIf { it.isNotBlank() && it != "null" },
+            status = o.optString("status", "STOPPED"),
+            tunnelStatus = o.optString("tunnelStatus", "OFF"),
+            pid = if (o.isNull("pid")) null else o.optInt("pid"),
+            logs = (0 until logsArr.length()).map { logsArr.optString(it) },
+            error = o.optString("error").takeIf { it.isNotBlank() && it != "null" }
+        )
+    }
 }

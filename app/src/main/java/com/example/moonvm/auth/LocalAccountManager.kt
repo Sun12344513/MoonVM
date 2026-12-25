@@ -27,13 +27,19 @@ data class LocalAccount(
     val createdAtMs: Long = System.currentTimeMillis(),
     val vmId: String = ""
 ) {
+    val hasPassword: Boolean
+        get() = passwordHash.isNotEmpty()
+
     fun buildGuestProvisionCommand(passwordPlaceholder: String = "<YOUR_PASSWORD>"): String = when (role) {
         MoonVmAccountRole.ROOT ->
-            "echo \"root:$passwordPlaceholder\" | sudo chpasswd && echo \"[OK] root password updated\""
+            if (hasPassword) "echo \"root:$passwordPlaceholder\" | sudo chpasswd && echo \"[OK] root password updated\""
+            else "sudo passwd -d root && echo \"[OK] root password cleared\""
         MoonVmAccountRole.ADMINISTRATOR ->
-            "sudo useradd -m -s /bin/bash \"$username\" && echo \"$username:$passwordPlaceholder\" | sudo chpasswd && (sudo usermod -aG sudo \"$username\" 2>/dev/null || sudo usermod -aG wheel \"$username\" 2>/dev/null || true) && echo \"[OK] admin '$username' ready\""
+            if (hasPassword) "sudo useradd -m -s /bin/bash \"$username\" && echo \"$username:$passwordPlaceholder\" | sudo chpasswd && (sudo usermod -aG sudo \"$username\" 2>/dev/null || sudo usermod -aG wheel \"$username\" 2>/dev/null || true) && echo \"[OK] admin '$username' ready\""
+            else "sudo useradd -m -s /bin/bash \"$username\" && sudo passwd -d \"$username\" && (sudo usermod -aG sudo \"$username\" 2>/dev/null || sudo usermod -aG wheel \"$username\" 2>/dev/null || true) && echo \"[OK] admin '$username' ready (no password)\""
         MoonVmAccountRole.USER ->
-            "sudo useradd -m -s /bin/bash \"$username\" && echo \"$username:$passwordPlaceholder\" | sudo chpasswd && echo \"[OK] user '$username' ready\""
+            if (hasPassword) "sudo useradd -m -s /bin/bash \"$username\" && echo \"$username:$passwordPlaceholder\" | sudo chpasswd && echo \"[OK] user '$username' ready\""
+            else "sudo useradd -m -s /bin/bash \"$username\" && sudo passwd -d \"$username\" && echo \"[OK] user '$username' ready (no password)\""
     }
 }
 
@@ -43,9 +49,6 @@ data class UsernameCheckResult(
 )
 
 object AccountValidator {
-    // 3..20 chars, ASCII letters/digits, optional single underscore strictly between alphanumerics.
-    // Allows: moon_vn, Moon_VN, user123, Abc
-    // Rejects: _ghd, gdy_, yeh_hshe_jejs, a__b, moon-vn, spaces, <3 or >20 chars
     private val usernameRegex = Regex("^(?=[A-Za-z0-9_]{3,20}$)[A-Za-z0-9]+(?:_[A-Za-z0-9]+)?$")
     private val emailRegex = Regex("^[A-Za-z0-9._%+\\-]+@[A-Za-z0-9.\\-]+\\.[A-Za-z]{2,}$")
 
@@ -53,14 +56,14 @@ object AccountValidator {
         val u = raw.trim()
         return when {
             u.isEmpty() -> UsernameCheckResult(false, "Username is required")
-            u.length < 3 -> UsernameCheckResult(false, "Minimum 3 characters (e.g. moon_vn)")
+            u.length < 3 -> UsernameCheckResult(false, "Minimum 3 characters")
             u.length > 20 -> UsernameCheckResult(false, "Maximum 20 characters")
             u.any { !it.isLetterOrDigit() || it.code > 127 } && u.any { it != '_' && (!it.isLetterOrDigit() || it.code > 127) } ->
-                UsernameCheckResult(false, "Only English letters (A-Z, a-z), digits (0-9), and one '_' allowed")
-            u.startsWith("_") -> UsernameCheckResult(false, "Cannot start with '_' (e.g. _ghd is invalid)")
-            u.endsWith("_") -> UsernameCheckResult(false, "Cannot end with '_' (e.g. gdy_ is invalid)")
-            u.count { it == '_' } > 1 -> UsernameCheckResult(false, "Only one '_' allowed (e.g. yeh_hshe_jejs is invalid)")
-            !usernameRegex.matches(u) -> UsernameCheckResult(false, "Invalid format. Example: moon_vn or Moon_VN")
+                UsernameCheckResult(false, "Use A-Z, a-z, 0-9, and one '_'")
+            u.startsWith("_") -> UsernameCheckResult(false, "Cannot start with '_'")
+            u.endsWith("_") -> UsernameCheckResult(false, "Cannot end with '_'")
+            u.count { it == '_' } > 1 -> UsernameCheckResult(false, "Only one '_' allowed")
+            !usernameRegex.matches(u) -> UsernameCheckResult(false, "Invalid username format")
             else -> UsernameCheckResult(true, null)
         }
     }
@@ -79,17 +82,12 @@ object AccountValidator {
             }
         }
     }
-
-    fun generateVerificationCode(): String {
-        val rng = SecureRandom()
-        val num = rng.nextInt(900_000) + 100_000
-        return num.toString()
-    }
 }
 
 /**
- * Local-first account store supporting Root, Administrator, and User identities.
- * Passwords are stored strictly as salted SHA-256 hashes (never plaintext).
+ * Per-VM guest OS account store supporting Root, Administrator, and User identities.
+ * Password is OPTIONAL for VM guest accounts; no email is required.
+ * When set, passwords are stored strictly as salted SHA-256 hashes (never plaintext).
  */
 class LocalAccountManager(context: Context) {
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -112,7 +110,7 @@ class LocalAccountManager(context: Context) {
 
     fun createAccount(
         username: String,
-        email: String,
+        email: String = "",
         password: String,
         role: MoonVmAccountRole,
         vmId: String = ""
@@ -122,22 +120,26 @@ class LocalAccountManager(context: Context) {
         val cleanVmId = vmId.trim()
         val userCheck = AccountValidator.validateUsername(cleanUser)
         if (!userCheck.valid) return Result.failure(IllegalArgumentException(userCheck.error ?: "Invalid username"))
-        val emailErr = AccountValidator.validateEmail(cleanEmail)
-        if (emailErr != null) return Result.failure(IllegalArgumentException(emailErr))
-        if (password.length < 6) {
-            return Result.failure(IllegalArgumentException("Password must be at least 6 characters"))
+        if (cleanEmail.isNotEmpty()) {
+            val emailErr = AccountValidator.validateEmail(cleanEmail)
+            if (emailErr != null) return Result.failure(IllegalArgumentException(emailErr))
+        }
+        if (password.isNotEmpty() && password.length < 4) {
+            return Result.failure(IllegalArgumentException("Password must be at least 4 characters, or leave blank"))
         }
         val sameVm = _accounts.value.filter { it.vmId == cleanVmId }
         if (sameVm.any { it.username.equals(cleanUser, ignoreCase = true) }) {
             return Result.failure(IllegalArgumentException("Username '$cleanUser' already exists in this VM"))
         }
-        if (sameVm.any { it.email.equals(cleanEmail, ignoreCase = true) }) {
-            return Result.failure(IllegalArgumentException("Email '$cleanEmail' is already registered in this VM"))
+        if (cleanEmail.isNotEmpty() && sameVm.any { it.email.equals(cleanEmail, ignoreCase = true) }) {
+            return Result.failure(IllegalArgumentException("Email '$cleanEmail' already exists in this VM"))
         }
 
-        val saltBytes = ByteArray(16).also { rng.nextBytes(it) }
-        val salt = Base64.encodeToString(saltBytes, Base64.NO_WRAP)
-        val hash = hashPassword(password, salt)
+        val salt = if (password.isNotEmpty()) {
+            Base64.encodeToString(ByteArray(16).also { rng.nextBytes(it) }, Base64.NO_WRAP)
+        } else ""
+        val hash = if (password.isNotEmpty()) hashPassword(password, salt) else ""
+
         val account = LocalAccount(
             id = "acc_" + java.util.UUID.randomUUID().toString().take(8),
             username = cleanUser,
@@ -157,7 +159,7 @@ class LocalAccountManager(context: Context) {
     }
 
     fun verifyPassword(account: LocalAccount, password: String): Boolean =
-        hashPassword(password, account.passwordSalt) == account.passwordHash
+        if (!account.hasPassword) true else hashPassword(password, account.passwordSalt) == account.passwordHash
 
     fun setActiveAccount(id: String?) {
         _activeAccountId.value = id

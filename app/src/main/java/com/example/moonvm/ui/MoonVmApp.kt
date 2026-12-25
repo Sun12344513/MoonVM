@@ -6,16 +6,24 @@ import android.content.ContextWrapper
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -51,6 +59,7 @@ import androidx.compose.material.icons.outlined.HealthAndSafety
 import androidx.compose.material.icons.outlined.Lan
 import androidx.compose.material.icons.outlined.Menu
 import androidx.compose.material.icons.outlined.PhotoCamera
+import androidx.compose.material.icons.outlined.RocketLaunch
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Storage
@@ -90,9 +99,11 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -104,6 +115,7 @@ import com.example.moonvm.model.UiState
 import com.example.moonvm.ui.screens.AutoSetupScreen
 import com.example.moonvm.ui.screens.AutomationCenterScreen
 import com.example.moonvm.ui.screens.DashboardScreen
+import com.example.moonvm.ui.screens.DeployScreen
 import com.example.moonvm.ui.screens.DiagnosticsScreen
 import com.example.moonvm.ui.screens.ErrorCenterScreen
 import com.example.moonvm.ui.screens.FileManagerScreen
@@ -145,6 +157,7 @@ val MOONVM_DESTINATIONS = listOf(
     NavDest("dashboard", "Dashboard", Icons.Outlined.Dashboard, primary = true),
     NavDest("auto_setup", "Auto Setup", Icons.Outlined.AutoFixHigh),
     NavDest("vms", "Virtual Machines", Icons.Outlined.Computer, primary = true),
+    NavDest("deploy", "Web Deploy", Icons.Outlined.RocketLaunch),
     NavDest("os_library", "OS Library", Icons.Outlined.CloudDownload),
     NavDest("desktop", "Remote Display", Icons.Outlined.DesktopWindows, primary = true),
     NavDest("ssh", "SSH Terminal", Icons.Outlined.Terminal, primary = true),
@@ -163,6 +176,9 @@ val MOONVM_DESTINATIONS = listOf(
 @Composable
 fun MoonVmWorkstation(
     viewModel: MoonVmViewModel,
+    accountStore: com.example.moonvm.auth.AppAccountStore,
+    activeUid: String,
+    isGoogleAccount: Boolean,
     userEmail: String,
     userName: String,
     onLocalSignOut: () -> Unit = {}
@@ -426,31 +442,101 @@ fun MoonVmWorkstation(
                 },
                 bottomBar = {
                     if (!isExpanded && !inFullscreenDesktop) {
-                        Surface(
-                            color = SlateSurface.copy(alpha = 0.90f),
-                            shadowElevation = 18.dp,
-                            tonalElevation = 8.dp,
-                            border = BorderStroke(0.5.dp, Color.White.copy(alpha = 0.10f)),
-                            modifier = Modifier.fillMaxWidth()
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .windowInsetsPadding(WindowInsets.navigationBars)
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            contentAlignment = Alignment.Center
                         ) {
-                            NavigationBar(
-                                containerColor = Color.Transparent,
-                                windowInsets = WindowInsets.navigationBars
-                            ) {
-                                primaryDests.forEach { dest ->
-                                    val shortLabel = when (dest.route) {
-                                        "dashboard" -> "Home"
-                                        "vms" -> "VMs"
-                                        "desktop" -> "VNC"
-                                        "ssh" -> "SSH"
-                                        else -> "Files"
-                                    }
-                                    NavigationBarItem(
-                                        selected = currentRoute == dest.route,
-                                        onClick = { currentRoute = dest.route },
-                                        icon = { Icon(dest.icon, contentDescription = dest.label) },
-                                        label = { Text(shortLabel, style = MaterialTheme.typography.labelSmall) }
+                            Surface(
+                                shape = RoundedCornerShape(26.dp),
+                                color = Color(0xFF141C29).copy(alpha = 0.90f),
+                                shadowElevation = 22.dp,
+                                tonalElevation = 10.dp,
+                                border = BorderStroke(
+                                    1.dp,
+                                    Brush.verticalGradient(
+                                        listOf(Color.White.copy(alpha = 0.24f), Color.White.copy(alpha = 0.05f))
                                     )
+                                ),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                                    horizontalArrangement = Arrangement.SpaceEvenly,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    primaryDests.forEach { dest ->
+                                        val selected = currentRoute == dest.route
+                                        val shortLabel = when (dest.route) {
+                                            "dashboard" -> "Home"
+                                            "vms" -> "VMs"
+                                            "desktop" -> "VNC"
+                                            "ssh" -> "SSH"
+                                            else -> "Files"
+                                        }
+                                        val interaction = remember { MutableInteractionSource() }
+                                        val pressed by interaction.collectIsPressedAsState()
+                                        val scale by animateFloatAsState(
+                                            targetValue = when {
+                                                pressed -> 0.88f
+                                                selected -> 1.05f
+                                                else -> 1f
+                                            },
+                                            animationSpec = spring(dampingRatio = 0.65f, stiffness = Spring.StiffnessMediumLow),
+                                            label = "dock_scale_${dest.route}"
+                                        )
+                                        val pillColor by animateColorAsState(
+                                            targetValue = if (selected) ElectricBlueContainer.copy(alpha = 0.92f) else Color.Transparent,
+                                            animationSpec = spring(dampingRatio = 0.85f),
+                                            label = "dock_pill_${dest.route}"
+                                        )
+                                        val tint by animateColorAsState(
+                                            targetValue = if (selected) LuminousCyan else TextSecondary,
+                                            animationSpec = spring(dampingRatio = 0.85f),
+                                            label = "dock_tint_${dest.route}"
+                                        )
+                                        Surface(
+                                            shape = RoundedCornerShape(20.dp),
+                                            color = pillColor,
+                                            border = if (selected) BorderStroke(0.8.dp, LuminousCyan.copy(alpha = 0.35f)) else null,
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(52.dp)
+                                                .graphicsLayer {
+                                                    scaleX = scale
+                                                    scaleY = scale
+                                                }
+                                                .clickable(
+                                                    interactionSource = interaction,
+                                                    indication = null
+                                                ) { currentRoute = dest.route }
+                                        ) {
+                                            Column(
+                                                horizontalAlignment = Alignment.CenterHorizontally,
+                                                verticalArrangement = Arrangement.Center
+                                            ) {
+                                                Icon(
+                                                    dest.icon,
+                                                    contentDescription = dest.label,
+                                                    tint = tint,
+                                                    modifier = Modifier.size(22.dp)
+                                                )
+                                                Spacer(Modifier.height(2.dp))
+                                                Text(
+                                                    shortLabel,
+                                                    style = MaterialTheme.typography.labelSmall.copy(
+                                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+                                                    ),
+                                                    color = if (selected) Color(0xFFF5F7FA) else TextSecondary,
+                                                    maxLines = 1
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -482,10 +568,19 @@ fun MoonVmWorkstation(
                     AnimatedContent(
                         targetState = currentRoute,
                         transitionSpec = {
-                            (fadeIn(spring(dampingRatio = 0.85f)) +
-                                slideInVertically(spring(dampingRatio = 0.85f)) { it / 28 } +
-                                scaleIn(spring(dampingRatio = 0.85f), initialScale = 0.98f)) togetherWith
-                                fadeOut(spring())
+                            val fromIdx = MOONVM_DESTINATIONS.indexOfFirst { it.route == initialState }.coerceAtLeast(0)
+                            val toIdx = MOONVM_DESTINATIONS.indexOfFirst { it.route == targetState }.coerceAtLeast(0)
+                            val forward = toIdx >= fromIdx
+                            val slideSpec = spring<androidx.compose.ui.unit.IntOffset>(
+                                dampingRatio = 0.86f,
+                                stiffness = Spring.StiffnessMediumLow
+                            )
+                            (fadeIn(spring(dampingRatio = 0.86f)) +
+                                slideInHorizontally(slideSpec) { if (forward) it / 18 else -it / 18 } +
+                                scaleIn(spring(dampingRatio = 0.86f), initialScale = 0.97f)) togetherWith
+                                (fadeOut(spring(dampingRatio = 0.90f)) +
+                                    slideOutHorizontally(slideSpec) { if (forward) -it / 24 else it / 24 } +
+                                    scaleOut(spring(), targetScale = 0.985f))
                         },
                         modifier = Modifier.weight(1f).fillMaxHeight(),
                         label = "tab_route_animation"
@@ -493,6 +588,7 @@ fun MoonVmWorkstation(
                         when (route) {
                             "dashboard" -> DashboardScreen(viewModel) { currentRoute = it }
                             "auto_setup" -> AutoSetupScreen(viewModel) { currentRoute = it }
+                            "deploy" -> DeployScreen(viewModel) { currentRoute = it }
                             "os_library" -> OsLibraryScreen(viewModel) { currentRoute = it }
                             "vms" -> VmManagerScreen(
                                 viewModel = viewModel,
@@ -545,29 +641,45 @@ fun MoonVmWorkstation(
                             "logs" -> SystemLogsScreen(viewModel)
                             "settings" -> SettingsScreen(
                                 viewModel = viewModel,
+                                accountStore = accountStore,
+                                activeUid = activeUid,
+                                isGoogleAccount = isGoogleAccount,
                                 userEmail = userEmail,
                                 userName = userName,
                                 onSignOut = {
-                                    onLocalSignOut()
-                                    signOut(credentialManager, scope)
-                                },
-                                onDeleteFirebaseAccount = {
-                                    onLocalSignOut()
-                                    val u = Firebase.auth.currentUser
-                                    if (u != null) {
-                                        u.delete().addOnCompleteListener { task ->
-                                            if (task.isSuccessful) {
-                                                viewModel.notify("Account deleted")
-                                                signOut(credentialManager, scope)
-                                            } else {
-                                                viewModel.notify(
-                                                    task.exception?.message
-                                                        ?: "Re-sign in required to delete account"
-                                                )
-                                            }
+                                    if (isGoogleAccount) {
+                                        signOut(credentialManager, scope) {
+                                            onLocalSignOut()
                                         }
                                     } else {
-                                        signOut(credentialManager, scope)
+                                        onLocalSignOut()
+                                    }
+                                },
+                                onDeleteFirebaseAccount = {
+                                    if (!isGoogleAccount) {
+                                        accountStore.deleteAccount(activeUid)
+                                        onLocalSignOut()
+                                    } else {
+                                        val u = Firebase.auth.currentUser
+                                        if (u != null) {
+                                            u.delete().addOnCompleteListener { task ->
+                                                if (task.isSuccessful) {
+                                                    accountStore.deleteAccount(activeUid)
+                                                    viewModel.notify("Account deleted")
+                                                    signOut(credentialManager, scope) {
+                                                        onLocalSignOut()
+                                                    }
+                                                } else {
+                                                    viewModel.notify(
+                                                        task.exception?.message
+                                                            ?: "Re-sign in required to delete Google account"
+                                                    )
+                                                }
+                                            }
+                                        } else {
+                                            accountStore.deleteAccount(activeUid)
+                                            onLocalSignOut()
+                                        }
                                     }
                                 },
                                 onKillAllExit = {

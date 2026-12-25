@@ -936,8 +936,8 @@ fun VmManagerScreen(
     createUserForVmId?.let { targetVmId ->
         CreateAccountDialog(
             onDismiss = { createUserForVmId = null },
-            onCreate = { u, e, p, r ->
-                viewModel.createLocalAccount(u, e, p, r, targetVmId = targetVmId)
+            onCreate = { u, p, r ->
+                viewModel.createLocalAccount(u, "", p, r, targetVmId = targetVmId)
             }
         )
     }

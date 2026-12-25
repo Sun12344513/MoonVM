@@ -1,26 +1,42 @@
 package com.example.moonvm.ui.screens
 
+import android.graphics.Paint
+import android.graphics.Typeface
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -30,7 +46,6 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBackIos
@@ -39,7 +54,7 @@ import androidx.compose.material.icons.outlined.Email
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.Refresh
-import androidx.compose.material.icons.outlined.VerifiedUser
+import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.AlertDialog
@@ -58,7 +73,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -70,12 +84,13 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
@@ -88,32 +103,39 @@ import com.example.moonvm.auth.AppAccountStore
 import com.example.moonvm.auth.attemptAutoSignIn
 import com.example.moonvm.auth.onGoogleSignInClicked
 import com.example.ui.theme.ElectricBlue
-import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.LuminousCyan
 import com.example.ui.theme.ObsidianCanvas
 import com.example.ui.theme.StatusError
 import com.example.ui.theme.StatusErrorContainer
-import com.example.ui.theme.StatusRunning
-import com.example.ui.theme.TerminalBackground
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
-import kotlinx.coroutines.delay
+import kotlin.random.Random
 
-private val AppleGlassSurface = Color(0xFF151C28).copy(alpha = 0.88f)
-private val AppleInputFill = Color(0xFF0D131D).copy(alpha = 0.90f)
-private val AppleBorderTop = Color.White.copy(alpha = 0.22f)
-private val AppleBorderBottom = Color.White.copy(alpha = 0.05f)
+private val AppleGlassSurface = Color(0xFF161D2A).copy(alpha = 0.84f)
+private val AppleInputFill = Color(0xFF0C121B).copy(alpha = 0.90f)
+private val AppleBorderTop = Color.White.copy(alpha = 0.28f)
+private val AppleBorderBottom = Color.White.copy(alpha = 0.06f)
 private val AppleTextPrimary = Color(0xFFF5F7FA)
 private val AppleTextSecondary = Color(0xFF98A6B8)
 
 private enum class AuthStep {
     WELCOME,
-    FORM,
-    SIGN_UP_OTP,
-    FORGOT_EMAIL,
-    FORGOT_OTP,
-    FORGOT_RESET,
+    LOCAL_FORM,
     GOOGLE_USERNAME
+}
+
+@Composable
+private fun Modifier.applePressScale(interactionSource: MutableInteractionSource): Modifier {
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed) 0.96f else 1f,
+        animationSpec = spring(dampingRatio = 0.65f, stiffness = Spring.StiffnessMediumLow),
+        label = "apple_press_scale"
+    )
+    return this.graphicsLayer {
+        scaleX = scale
+        scaleY = scale
+    }
 }
 
 @Composable
@@ -131,32 +153,11 @@ fun AuthScreen(
         mutableStateOf(if (!pendingGoogleUid.isNullOrBlank()) AuthStep.GOOGLE_USERNAME else AuthStep.WELCOME)
     }
     var isRegisterMode by remember { mutableStateOf(false) }
-
     var isLoading by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
-    // Draft registration data held until OTP passes
-    var draftUsername by remember { mutableStateOf("") }
-    var draftEmail by remember { mutableStateOf("") }
-    var draftPassword by remember { mutableStateOf("") }
-
-    // OTP state shared by Sign Up & Forgot Recovery
-    var otpCode by remember { mutableStateOf("") }
-    var otpSecondsLeft by remember { mutableIntStateOf(0) }
-
-    // Recovery target email
-    var recoveryEmail by remember { mutableStateOf("") }
-
-    // Pending Google user waiting for one-time username setup
     var googleUid by remember(pendingGoogleUid) { mutableStateOf(pendingGoogleUid.orEmpty()) }
     var googleEmail by remember(pendingGoogleEmail) { mutableStateOf(pendingGoogleEmail.orEmpty()) }
-
-    LaunchedEffect(step, otpSecondsLeft) {
-        if ((step == AuthStep.SIGN_UP_OTP || step == AuthStep.FORGOT_OTP) && otpSecondsLeft > 0) {
-            delay(1000L)
-            otpSecondsLeft -= 1
-        }
-    }
 
     LaunchedEffect(pendingGoogleUid) {
         if (pendingGoogleUid.isNullOrBlank()) {
@@ -184,11 +185,6 @@ fun AuthScreen(
         }
     }
 
-    fun issueOtp() {
-        otpCode = AccountValidator.generateVerificationCode()
-        otpSecondsLeft = 120
-    }
-
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -196,16 +192,23 @@ fun AuthScreen(
             .drawBehind {
                 drawCircle(
                     brush = Brush.radialGradient(
-                        colors = listOf(ElectricBlue.copy(alpha = 0.30f), Color.Transparent),
-                        center = Offset(size.width * 0.18f, size.height * 0.14f),
-                        radius = size.maxDimension * 0.65f
+                        colors = listOf(ElectricBlue.copy(alpha = 0.34f), Color.Transparent),
+                        center = Offset(size.width * 0.14f, size.height * 0.12f),
+                        radius = size.maxDimension * 0.68f
                     )
                 )
                 drawCircle(
                     brush = Brush.radialGradient(
-                        colors = listOf(LuminousCyan.copy(alpha = 0.20f), Color.Transparent),
-                        center = Offset(size.width * 0.86f, size.height * 0.84f),
-                        radius = size.maxDimension * 0.55f
+                        colors = listOf(LuminousCyan.copy(alpha = 0.22f), Color.Transparent),
+                        center = Offset(size.width * 0.88f, size.height * 0.86f),
+                        radius = size.maxDimension * 0.56f
+                    )
+                )
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(Color(0xFF6366F1).copy(alpha = 0.16f), Color.Transparent),
+                        center = Offset(size.width * 0.82f, size.height * 0.18f),
+                        radius = size.maxDimension * 0.42f
                     )
                 )
             }
@@ -214,15 +217,21 @@ fun AuthScreen(
             targetState = step,
             transitionSpec = {
                 val forward = targetState.ordinal >= initialState.ordinal
+                val springSpec = spring<androidx.compose.ui.unit.IntOffset>(dampingRatio = 0.84f, stiffness = Spring.StiffnessMediumLow)
                 if (forward) {
-                    (slideInHorizontally(spring(dampingRatio = 0.82f)) { it / 3 } +
-                        scaleIn(spring(dampingRatio = 0.85f), initialScale = 0.96f) +
-                        fadeIn()) togetherWith
-                        (slideOutHorizontally(spring()) { -it / 4 } + fadeOut())
+                    (slideInHorizontally(springSpec) { it / 3 } +
+                        scaleIn(spring(dampingRatio = 0.85f), initialScale = 0.94f) +
+                        fadeIn(spring())) togetherWith
+                        (slideOutHorizontally(springSpec) { -it / 4 } +
+                            scaleOut(spring(), targetScale = 0.96f) +
+                            fadeOut(spring()))
                 } else {
-                    (slideInHorizontally(spring(dampingRatio = 0.82f)) { -it / 3 } +
-                        fadeIn()) togetherWith
-                        (slideOutHorizontally(spring()) { it / 4 } + fadeOut())
+                    (slideInHorizontally(springSpec) { -it / 3 } +
+                        scaleIn(spring(dampingRatio = 0.85f), initialScale = 0.94f) +
+                        fadeIn(spring())) togetherWith
+                        (slideOutHorizontally(springSpec) { it / 4 } +
+                            scaleOut(spring(), targetScale = 0.96f) +
+                            fadeOut(spring()))
                 }
             },
             label = "auth_step_transition"
@@ -261,98 +270,26 @@ fun AuthScreen(
                             onAuthCancelled = { isLoading = false }
                         )
                     },
-                    onOpenEmailAuth = {
+                    onOpenLocalAuth = {
                         errorMessage = null
                         isRegisterMode = false
-                        step = AuthStep.FORM
+                        step = AuthStep.LOCAL_FORM
                     }
                 )
 
-                AuthStep.FORM -> AuthFormScreen(
+                AuthStep.LOCAL_FORM -> LocalAccountFormScreen(
                     isRegisterMode = isRegisterMode,
                     onToggleMode = { isRegisterMode = it },
                     onBack = { step = AuthStep.WELCOME },
-                    onForgot = { step = AuthStep.FORGOT_EMAIL },
                     onSignIn = { identifier, password ->
-                        accountStore.signIn(identifier, password)
+                        accountStore.signInLocal(identifier, password)
                             .onSuccess { onAuthSuccess() }
                             .map { }
                     },
-                    onRequestSignUpOtp = { username, email, password ->
-                        val err = accountStore.validateRegistrationDraft(username, email, password)
-                        if (err != null) {
-                            err
-                        } else {
-                            draftUsername = username.trim()
-                            draftEmail = email.trim()
-                            draftPassword = password
-                            issueOtp()
-                            step = AuthStep.SIGN_UP_OTP
-                            null
-                        }
-                    }
-                )
-
-                AuthStep.SIGN_UP_OTP -> OtpVerificationScreen(
-                    title = "Verify OTP",
-                    subtitle = "Enter the 6-digit code to create @$draftUsername ($draftEmail).",
-                    otpCode = otpCode,
-                    secondsLeft = otpSecondsLeft,
-                    onBack = { step = AuthStep.FORM },
-                    onResend = { issueOtp() },
-                    onVerified = {
-                        val res = accountStore.registerAfterOtp(draftUsername, draftEmail, draftPassword)
-                        if (res.isSuccess) {
-                            onAuthSuccess()
-                            null
-                        } else {
-                            res.exceptionOrNull()?.message ?: "Could not create account."
-                        }
-                    }
-                )
-
-                AuthStep.FORGOT_EMAIL -> ForgotEmailScreen(
-                    onBack = { step = AuthStep.FORM },
-                    onSendOtp = { email ->
-                        val acc = accountStore.findByEmail(email)
-                        when {
-                            acc == null -> "No account found with this email."
-                            acc.provider == com.example.moonvm.auth.AppAuthProvider.GOOGLE ->
-                                "This email uses Sign in with Google."
-                            else -> {
-                                recoveryEmail = acc.email
-                                issueOtp()
-                                step = AuthStep.FORGOT_OTP
-                                null
-                            }
-                        }
-                    }
-                )
-
-                AuthStep.FORGOT_OTP -> OtpVerificationScreen(
-                    title = "Recovery OTP",
-                    subtitle = "Verify the 6-digit code for $recoveryEmail to reset your account.",
-                    otpCode = otpCode,
-                    secondsLeft = otpSecondsLeft,
-                    onBack = { step = AuthStep.FORGOT_EMAIL },
-                    onResend = { issueOtp() },
-                    onVerified = {
-                        step = AuthStep.FORGOT_RESET
-                        null
-                    }
-                )
-
-                AuthStep.FORGOT_RESET -> ForgotResetScreen(
-                    currentUsername = accountStore.findByEmail(recoveryEmail)?.username.orEmpty(),
-                    onBack = { step = AuthStep.FORGOT_EMAIL },
-                    onConfirmReset = { newUsername, newPassword ->
-                        val res = accountStore.recoverAndReset(recoveryEmail, newUsername, newPassword)
-                        if (res.isSuccess) {
-                            onAuthSuccess()
-                            null
-                        } else {
-                            res.exceptionOrNull()?.message ?: "Reset failed."
-                        }
+                    onRegister = { username, email, password ->
+                        accountStore.registerLocal(username, email, password)
+                            .onSuccess { onAuthSuccess() }
+                            .map { }
                     }
                 )
 
@@ -380,11 +317,12 @@ private fun appleFieldColors() = OutlinedTextFieldDefaults.colors(
     focusedContainerColor = AppleInputFill,
     unfocusedContainerColor = AppleInputFill,
     focusedBorderColor = LuminousCyan.copy(alpha = 0.85f),
-    unfocusedBorderColor = Color.White.copy(alpha = 0.12f),
+    unfocusedBorderColor = Color.White.copy(alpha = 0.14f),
     focusedTextColor = AppleTextPrimary,
     unfocusedTextColor = AppleTextPrimary,
     focusedLabelColor = LuminousCyan,
-    unfocusedLabelColor = AppleTextSecondary
+    unfocusedLabelColor = AppleTextSecondary,
+    cursorColor = LuminousCyan
 )
 
 @Composable
@@ -396,10 +334,10 @@ private fun AppleCardShell(
         modifier = modifier
             .widthIn(max = 420.dp)
             .fillMaxWidth(),
-        shape = RoundedCornerShape(30.dp),
+        shape = RoundedCornerShape(32.dp),
         color = AppleGlassSurface,
-        shadowElevation = 28.dp,
-        tonalElevation = 8.dp,
+        shadowElevation = 32.dp,
+        tonalElevation = 10.dp,
         border = BorderStroke(
             width = 1.dp,
             brush = Brush.verticalGradient(listOf(AppleBorderTop, AppleBorderBottom))
@@ -411,14 +349,17 @@ private fun AppleCardShell(
 
 @Composable
 private fun AuthTopBackButton(onBack: () -> Unit) {
+    val interaction = remember { MutableInteractionSource() }
     Surface(
         onClick = onBack,
+        interactionSource = interaction,
         shape = CircleShape,
         color = AppleGlassSurface,
-        shadowElevation = 10.dp,
+        shadowElevation = 12.dp,
         border = BorderStroke(1.dp, Brush.verticalGradient(listOf(AppleBorderTop, AppleBorderBottom))),
         modifier = Modifier
             .height(48.dp)
+            .applePressScale(interaction)
             .testTag("auth_back_button")
     ) {
         Row(
@@ -447,7 +388,7 @@ private fun AuthErrorBox(message: String) {
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(14.dp),
         color = StatusErrorContainer,
-        border = BorderStroke(1.dp, StatusError.copy(alpha = 0.4f))
+        border = BorderStroke(1.dp, StatusError.copy(alpha = 0.45f))
     ) {
         Text(
             text = message,
@@ -464,8 +405,11 @@ private fun AuthWelcomeCardView(
     isLoading: Boolean,
     errorMessage: String?,
     onGoogleSignIn: () -> Unit,
-    onOpenEmailAuth: () -> Unit
+    onOpenLocalAuth: () -> Unit
 ) {
+    val googleInteraction = remember { MutableInteractionSource() }
+    val localInteraction = remember { MutableInteractionSource() }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -477,15 +421,15 @@ private fun AuthWelcomeCardView(
             Column(
                 modifier = Modifier
                     .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 26.dp, vertical = 34.dp),
+                    .padding(horizontal = 26.dp, vertical = 38.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Surface(
-                    shape = RoundedCornerShape(24.dp),
+                    shape = RoundedCornerShape(26.dp),
                     color = Color(0xFF0E1520),
-                    shadowElevation = 16.dp,
+                    shadowElevation = 20.dp,
                     border = BorderStroke(1.dp, Brush.verticalGradient(listOf(AppleBorderTop, AppleBorderBottom))),
-                    modifier = Modifier.size(88.dp)
+                    modifier = Modifier.size(90.dp)
                 ) {
                     Image(
                         painter = painterResource(id = R.drawable.moonvm_icon_fg),
@@ -503,15 +447,9 @@ private fun AuthWelcomeCardView(
                     text = "MoonVM",
                     style = MaterialTheme.typography.headlineLarge.copy(
                         fontWeight = FontWeight.Bold,
-                        letterSpacing = (-0.5).sp
+                        letterSpacing = (-0.6).sp
                     ),
                     color = AppleTextPrimary
-                )
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    text = "Your Virtual Computer",
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = AppleTextSecondary
                 )
 
                 Spacer(Modifier.height(30.dp))
@@ -523,8 +461,9 @@ private fun AuthWelcomeCardView(
                 Button(
                     onClick = onGoogleSignIn,
                     enabled = !isLoading,
-                    shape = RoundedCornerShape(16.dp),
-                    elevation = ButtonDefaults.buttonElevation(defaultElevation = 8.dp, pressedElevation = 2.dp),
+                    interactionSource = googleInteraction,
+                    shape = RoundedCornerShape(18.dp),
+                    elevation = ButtonDefaults.buttonElevation(defaultElevation = 10.dp, pressedElevation = 2.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = Color.White,
                         contentColor = Color(0xFF0E131B)
@@ -532,6 +471,7 @@ private fun AuthWelcomeCardView(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(54.dp)
+                        .applePressScale(googleInteraction)
                         .testTag("google_sign_in_button")
                 ) {
                     if (isLoading) {
@@ -544,33 +484,35 @@ private fun AuthWelcomeCardView(
                     }
                 }
 
-                Spacer(Modifier.height(14.dp))
+                Spacer(Modifier.height(18.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    HorizontalDivider(modifier = Modifier.weight(1f), color = Color.White.copy(alpha = 0.1f))
+                    HorizontalDivider(modifier = Modifier.weight(1f), color = Color.White.copy(alpha = 0.12f))
                     Text("or", style = MaterialTheme.typography.labelSmall, color = AppleTextSecondary)
-                    HorizontalDivider(modifier = Modifier.weight(1f), color = Color.White.copy(alpha = 0.1f))
+                    HorizontalDivider(modifier = Modifier.weight(1f), color = Color.White.copy(alpha = 0.12f))
                 }
-                Spacer(Modifier.height(14.dp))
+                Spacer(Modifier.height(18.dp))
 
                 Surface(
-                    onClick = onOpenEmailAuth,
+                    onClick = onOpenLocalAuth,
                     enabled = !isLoading,
-                    shape = RoundedCornerShape(16.dp),
-                    color = Color(0xFF1F2A3C),
-                    shadowElevation = 6.dp,
+                    interactionSource = localInteraction,
+                    shape = RoundedCornerShape(18.dp),
+                    color = Color(0xFF1F2B3E),
+                    shadowElevation = 8.dp,
                     border = BorderStroke(1.dp, Brush.verticalGradient(listOf(AppleBorderTop, AppleBorderBottom))),
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(54.dp)
+                        .applePressScale(localInteraction)
                         .testTag("auth_email_sign_in_button")
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Text(
-                            text = "Sign In / Register App Account",
+                            text = "Sign In / Register",
                             style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
                             color = AppleTextPrimary
                         )
@@ -582,23 +524,157 @@ private fun AuthWelcomeCardView(
 }
 
 @Composable
-private fun AuthFormScreen(
+private fun AppleSlidingSegmentedControl(
+    leftLabel: String,
+    rightLabel: String,
+    isRightSelected: Boolean,
+    onSelectRight: (Boolean) -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = Color(0xFF0A1018).copy(alpha = 0.92f),
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.10f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(56.dp)
+    ) {
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(4.dp)
+        ) {
+            val pillWidth = maxWidth / 2
+            val pillOffset by animateDpAsState(
+                targetValue = if (isRightSelected) pillWidth else 0.dp,
+                animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMedium),
+                label = "segment_slide"
+            )
+            // Sliding frosted indicator pill
+            Surface(
+                modifier = Modifier
+                    .offset(x = pillOffset)
+                    .width(pillWidth)
+                    .fillMaxHeight(),
+                shape = RoundedCornerShape(14.dp),
+                color = Color(0xFF24334B),
+                shadowElevation = 8.dp,
+                border = BorderStroke(1.dp, Brush.verticalGradient(listOf(AppleBorderTop, AppleBorderBottom)))
+            ) {}
+
+            Row(modifier = Modifier.fillMaxSize()) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) { onSelectRight(false) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = leftLabel,
+                        style = MaterialTheme.typography.labelLarge.copy(
+                            fontWeight = if (!isRightSelected) FontWeight.SemiBold else FontWeight.Medium
+                        ),
+                        color = if (!isRightSelected) AppleTextPrimary else AppleTextSecondary
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) { onSelectRight(true) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = rightLabel,
+                        style = MaterialTheme.typography.labelLarge.copy(
+                            fontWeight = if (isRightSelected) FontWeight.SemiBold else FontWeight.Medium
+                        ),
+                        color = if (isRightSelected) AppleTextPrimary else AppleTextSecondary
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AuthCaptchaCanvas(code: String, modifier: Modifier = Modifier) {
+    val seed = remember(code) { code.hashCode() }
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(16.dp),
+        color = Color(0xFF0B121D),
+        border = BorderStroke(1.dp, Brush.verticalGradient(listOf(LuminousCyan.copy(alpha = 0.45f), AppleBorderBottom)))
+    ) {
+        Canvas(modifier = Modifier.fillMaxWidth().height(56.dp)) {
+            val rng = Random(seed)
+            repeat(6) {
+                drawLine(
+                    color = Color(0xFF355C84).copy(alpha = 0.65f),
+                    start = Offset(rng.nextFloat() * size.width, rng.nextFloat() * size.height),
+                    end = Offset(rng.nextFloat() * size.width, rng.nextFloat() * size.height),
+                    strokeWidth = 2.2f
+                )
+            }
+            repeat(28) {
+                drawCircle(
+                    color = LuminousCyan.copy(alpha = 0.35f),
+                    radius = rng.nextFloat() * 2.8f + 1f,
+                    center = Offset(rng.nextFloat() * size.width, rng.nextFloat() * size.height)
+                )
+            }
+            val paint = Paint().apply {
+                isAntiAlias = true
+                textSize = size.height * 0.56f
+                typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            }
+            val stepX = size.width / (code.length + 1).coerceAtLeast(1)
+            val palette = listOf(0xFF63E6FF, 0xFFF5F7FA, 0xFFFFD166, 0xFF8BE9FD, 0xFFA5F3FC)
+            code.forEachIndexed { idx, ch ->
+                paint.color = palette[rng.nextInt(palette.size)].toInt()
+                val x = stepX * (idx + 0.55f)
+                val y = size.height * 0.68f + (rng.nextFloat() - 0.5f) * 10f
+                val angle = (rng.nextFloat() - 0.5f) * 26f
+                val nc = drawContext.canvas.nativeCanvas
+                nc.save()
+                nc.rotate(angle, x, y)
+                nc.drawText(ch.toString(), x, y, paint)
+                nc.restore()
+            }
+        }
+    }
+}
+
+@Composable
+private fun LocalAccountFormScreen(
     isRegisterMode: Boolean,
     onToggleMode: (Boolean) -> Unit,
     onBack: () -> Unit,
-    onForgot: () -> Unit,
     onSignIn: (identifier: String, password: String) -> Result<Unit>,
-    onRequestSignUpOtp: (username: String, email: String, password: String) -> String?
+    onRegister: (username: String, email: String, password: String) -> Result<Unit>
 ) {
     BackHandler(onBack = onBack)
 
-    var identifier by remember { mutableStateOf("") }
     var username by remember { mutableStateOf("") }
     var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var confirmPassword by remember { mutableStateOf("") }
     var showPassword by remember { mutableStateOf(false) }
+    var captchaText by remember { mutableStateOf(AccountValidator.generateCaptcha()) }
+    var captchaInput by remember { mutableStateOf("") }
     var errMsg by remember { mutableStateOf<String?>(null) }
+
+    val usernameCheck = remember(username) { AccountValidator.validateUsername(username) }
+    val emailErr = remember(email) { if (email.isBlank()) null else AccountValidator.validateEmail(email) }
+    val submitInteraction = remember { MutableInteractionSource() }
 
     Column(
         modifier = Modifier
@@ -616,59 +692,99 @@ private fun AuthFormScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Text(
-                        text = if (isRegisterMode) "Sign Up" else "Sign In",
-                        style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Bold),
-                        color = AppleTextPrimary
-                    )
-
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = Color(0xFF0C121B),
-                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.08f)),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(Modifier.padding(4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            SegmentPill("Sign In", !isRegisterMode, { onToggleMode(false); errMsg = null }, Modifier.weight(1f))
-                            SegmentPill("Sign Up", isRegisterMode, { onToggleMode(true); errMsg = null }, Modifier.weight(1f))
-                        }
+                    AnimatedContent(
+                        targetState = isRegisterMode,
+                        transitionSpec = {
+                            (fadeIn(spring()) + slideInVertically { if (targetState) it / 3 else -it / 3 }) togetherWith
+                                (fadeOut(spring()) + slideOutVertically { if (targetState) -it / 3 else it / 3 })
+                        },
+                        label = "auth_mode_title"
+                    ) { reg ->
+                        Text(
+                            text = if (reg) "Register" else "Sign In",
+                            style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
+                            color = AppleTextPrimary
+                        )
                     }
 
-                    val colors = appleFieldColors()
+                    AppleSlidingSegmentedControl(
+                        leftLabel = "Sign In",
+                        rightLabel = "Register",
+                        isRightSelected = isRegisterMode,
+                        onSelectRight = { reg ->
+                            if (reg != isRegisterMode) {
+                                onToggleMode(reg)
+                                errMsg = null
+                                if (reg) {
+                                    captchaText = AccountValidator.generateCaptcha()
+                                    captchaInput = ""
+                                }
+                            }
+                        }
+                    )
 
-                    if (isRegisterMode) {
-                        OutlinedTextField(
-                            value = username,
-                            onValueChange = { username = it.take(20); errMsg = null },
-                            label = { Text("Username") },
-                            leadingIcon = { Icon(Icons.Outlined.AlternateEmail, null, tint = AppleTextSecondary, modifier = Modifier.size(20.dp)) },
-                            singleLine = true,
-                            shape = RoundedCornerShape(16.dp),
-                            colors = colors,
-                            modifier = Modifier.fillMaxWidth().testTag("app_auth_username")
-                        )
-                        OutlinedTextField(
-                            value = email,
-                            onValueChange = { email = it.trim(); errMsg = null },
-                            label = { Text("Email") },
-                            leadingIcon = { Icon(Icons.Outlined.Email, null, tint = AppleTextSecondary, modifier = Modifier.size(20.dp)) },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
-                            singleLine = true,
-                            shape = RoundedCornerShape(16.dp),
-                            colors = colors,
-                            modifier = Modifier.fillMaxWidth().testTag("app_auth_email")
-                        )
-                    } else {
-                        OutlinedTextField(
-                            value = identifier,
-                            onValueChange = { identifier = it.trim(); errMsg = null },
-                            label = { Text("Email or Username") },
-                            leadingIcon = { Icon(Icons.Outlined.Person, null, tint = AppleTextSecondary, modifier = Modifier.size(20.dp)) },
-                            singleLine = true,
-                            shape = RoundedCornerShape(16.dp),
-                            colors = colors,
-                            modifier = Modifier.fillMaxWidth().testTag("app_auth_identifier")
-                        )
+                    val colors = appleFieldColors()
+                    OutlinedTextField(
+                        value = username,
+                        onValueChange = { username = it.take(if (isRegisterMode) 20 else 64); errMsg = null },
+                        label = { Text(if (isRegisterMode) "Username" else "Username or Email") },
+                        leadingIcon = { Icon(Icons.Outlined.Person, null, tint = AppleTextSecondary, modifier = Modifier.size(20.dp)) },
+                        isError = isRegisterMode && username.isNotBlank() && !usernameCheck.valid,
+                        supportingText = if (isRegisterMode) {
+                            {
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text(
+                                        text = when {
+                                            username.isEmpty() -> "3–20 chars (A-Z, 0-9, max 1 '_')"
+                                            !usernameCheck.valid -> usernameCheck.error.orEmpty()
+                                            else -> "Valid username"
+                                        },
+                                        color = when {
+                                            username.isEmpty() -> AppleTextSecondary
+                                            !usernameCheck.valid -> StatusError
+                                            else -> com.example.ui.theme.StatusRunning
+                                        },
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
+                                    Text(
+                                        text = "${username.length}/20",
+                                        color = if (username.length in 3..20 && usernameCheck.valid) com.example.ui.theme.StatusRunning else AppleTextSecondary,
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
+                                }
+                            }
+                        } else null,
+                        singleLine = true,
+                        shape = RoundedCornerShape(16.dp),
+                        colors = colors,
+                        modifier = Modifier.fillMaxWidth().testTag("app_auth_username")
+                    )
+
+                    AnimatedContent(
+                        targetState = isRegisterMode,
+                        transitionSpec = {
+                            (fadeIn(spring(dampingRatio = 0.85f)) +
+                                slideInVertically(spring(dampingRatio = 0.85f)) { it / 4 }) togetherWith
+                                fadeOut(spring()) using SizeTransform(clip = false)
+                        },
+                        label = "register_email_field"
+                    ) { reg ->
+                        if (reg) {
+                            OutlinedTextField(
+                                value = email,
+                                onValueChange = { email = it.trim(); errMsg = null },
+                                label = { Text("Email") },
+                                leadingIcon = { Icon(Icons.Outlined.Email, null, tint = AppleTextSecondary, modifier = Modifier.size(20.dp)) },
+                                isError = emailErr != null,
+                                supportingText = emailErr?.let { err -> { Text(err, color = StatusError, style = MaterialTheme.typography.labelSmall) } },
+                                singleLine = true,
+                                shape = RoundedCornerShape(16.dp),
+                                colors = colors,
+                                modifier = Modifier.fillMaxWidth().testTag("app_auth_email")
+                            )
+                        } else {
+                            Spacer(Modifier.height(0.dp))
+                        }
                     }
 
                     OutlinedTextField(
@@ -692,331 +808,117 @@ private fun AuthFormScreen(
                         modifier = Modifier.fillMaxWidth().testTag("app_auth_password")
                     )
 
-                    if (isRegisterMode) {
-                        OutlinedTextField(
-                            value = confirmPassword,
-                            onValueChange = { confirmPassword = it; errMsg = null },
-                            label = { Text("Confirm Password") },
-                            leadingIcon = { Icon(Icons.Outlined.Lock, null, tint = AppleTextSecondary, modifier = Modifier.size(20.dp)) },
-                            visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
-                            singleLine = true,
-                            shape = RoundedCornerShape(16.dp),
-                            colors = colors,
-                            modifier = Modifier.fillMaxWidth().testTag("app_auth_confirm_password")
-                        )
+                    AnimatedContent(
+                        targetState = isRegisterMode,
+                        transitionSpec = {
+                            (fadeIn(spring(dampingRatio = 0.85f)) +
+                                slideInVertically(spring(dampingRatio = 0.85f)) { it / 4 }) togetherWith
+                                fadeOut(spring()) using SizeTransform(clip = false)
+                        },
+                        label = "register_extra_fields"
+                    ) { reg ->
+                        if (reg) {
+                            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                OutlinedTextField(
+                                    value = confirmPassword,
+                                    onValueChange = { confirmPassword = it; errMsg = null },
+                                    label = { Text("Confirm Password") },
+                                    leadingIcon = { Icon(Icons.Outlined.Lock, null, tint = AppleTextSecondary, modifier = Modifier.size(20.dp)) },
+                                    visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                                    singleLine = true,
+                                    shape = RoundedCornerShape(16.dp),
+                                    colors = colors,
+                                    modifier = Modifier.fillMaxWidth().testTag("app_auth_confirm_password")
+                                )
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    AuthCaptchaCanvas(
+                                        code = captchaText,
+                                        modifier = Modifier.weight(1f).height(56.dp)
+                                    )
+                                    Surface(
+                                        onClick = {
+                                            captchaText = AccountValidator.generateCaptcha()
+                                            captchaInput = ""
+                                        },
+                                        shape = RoundedCornerShape(16.dp),
+                                        color = Color(0xFF1F2B3E),
+                                        border = BorderStroke(1.dp, Brush.verticalGradient(listOf(AppleBorderTop, AppleBorderBottom))),
+                                        modifier = Modifier.size(56.dp)
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(Icons.Outlined.Refresh, contentDescription = "Refresh CAPTCHA", tint = LuminousCyan)
+                                        }
+                                    }
+                                }
+
+                                OutlinedTextField(
+                                    value = captchaInput,
+                                    onValueChange = { captchaInput = it.uppercase().take(6); errMsg = null },
+                                    label = { Text("CAPTCHA") },
+                                    leadingIcon = { Icon(Icons.Outlined.Shield, null, tint = AppleTextSecondary, modifier = Modifier.size(20.dp)) },
+                                    singleLine = true,
+                                    shape = RoundedCornerShape(16.dp),
+                                    colors = colors,
+                                    modifier = Modifier.fillMaxWidth().testTag("app_auth_captcha")
+                                )
+                            }
+                        } else {
+                            Spacer(Modifier.height(0.dp))
+                        }
                     }
 
                     if (errMsg != null) AuthErrorBox(errMsg.orEmpty())
 
                     Button(
-                        shape = RoundedCornerShape(16.dp),
+                        shape = RoundedCornerShape(18.dp),
+                        interactionSource = submitInteraction,
                         elevation = ButtonDefaults.buttonElevation(defaultElevation = 10.dp, pressedElevation = 2.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue, contentColor = Color.White),
-                        modifier = Modifier.fillMaxWidth().height(54.dp).testTag("app_auth_submit"),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(54.dp)
+                            .applePressScale(submitInteraction)
+                            .testTag("app_auth_submit"),
                         onClick = {
                             if (isRegisterMode) {
+                                if (!usernameCheck.valid) {
+                                    errMsg = usernameCheck.error ?: "Invalid username."
+                                    return@Button
+                                }
+                                val eCheck = AccountValidator.validateEmail(email)
+                                if (eCheck != null) {
+                                    errMsg = eCheck
+                                    return@Button
+                                }
+                                if (password.length < 6) {
+                                    errMsg = "Password must be at least 6 characters."
+                                    return@Button
+                                }
                                 if (password != confirmPassword) {
                                     errMsg = "Passwords do not match."
-                                } else {
-                                    errMsg = onRequestSignUpOtp(username, email, password)
+                                    return@Button
                                 }
-                            } else {
-                                onSignIn(identifier, password).onFailure { err ->
-                                    errMsg = err.message ?: "Sign in failed."
+                                if (!captchaInput.trim().equals(captchaText, ignoreCase = true)) {
+                                    errMsg = "CAPTCHA does not match."
+                                    captchaText = AccountValidator.generateCaptcha()
+                                    captchaInput = ""
+                                    return@Button
                                 }
                             }
+                            val res = if (isRegisterMode) onRegister(username, email, password)
+                            else onSignIn(username, password)
+                            res.onFailure { err -> errMsg = err.message ?: "Authentication failed." }
                         }
                     ) {
                         Text(
-                            text = if (isRegisterMode) "Next: Verify OTP" else "Sign In",
+                            text = if (isRegisterMode) "Register" else "Sign In",
                             style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
                         )
-                    }
-
-                    if (!isRegisterMode) {
-                        TextButton(
-                            onClick = onForgot,
-                            modifier = Modifier.height(48.dp).testTag("auth_forgot_button")
-                        ) {
-                            Text("Forgot account or password?", color = LuminousCyan)
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun OtpVerificationScreen(
-    title: String,
-    subtitle: String,
-    otpCode: String,
-    secondsLeft: Int,
-    onBack: () -> Unit,
-    onResend: () -> Unit,
-    onVerified: () -> String?
-) {
-    BackHandler(onBack = onBack)
-
-    var codeInput by remember { mutableStateOf("") }
-    var errMsg by remember { mutableStateOf<String?>(null) }
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .windowInsetsPadding(WindowInsets.safeDrawing)
-            .padding(horizontal = 20.dp, vertical = 14.dp)
-    ) {
-        AuthTopBackButton(onBack)
-        Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-            AppleCardShell {
-                Column(
-                    modifier = Modifier
-                        .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 24.dp, vertical = 28.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Icon(Icons.Outlined.VerifiedUser, contentDescription = null, tint = LuminousCyan, modifier = Modifier.size(40.dp))
-                    Text(title, style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold), color = AppleTextPrimary)
-                    Text(subtitle, style = MaterialTheme.typography.bodySmall, color = AppleTextSecondary, textAlign = TextAlign.Center)
-
-                    Surface(
-                        shape = RoundedCornerShape(18.dp),
-                        color = TerminalBackground,
-                        shadowElevation = 8.dp,
-                        border = BorderStroke(1.dp, LuminousCyan.copy(alpha = 0.5f)),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(vertical = 14.dp, horizontal = 12.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally
-                        ) {
-                            Text("ON-DEVICE OTP CODE", style = MaterialTheme.typography.labelSmall, color = AppleTextSecondary)
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                text = otpCode,
-                                style = MaterialTheme.typography.headlineLarge.copy(
-                                    fontFamily = JetBrainsMonoFamily,
-                                    fontWeight = FontWeight.Bold,
-                                    letterSpacing = 6.sp
-                                ),
-                                color = LuminousCyan
-                            )
-                            Text(
-                                text = if (secondsLeft > 0) "Expires in ${secondsLeft}s" else "Expired — tap Resend",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (secondsLeft > 0) StatusRunning else StatusError
-                            )
-                        }
-                    }
-
-                    Text(
-                        "MoonVM has no external mail server, so your one-time code is generated securely on this device.",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = AppleTextSecondary,
-                        textAlign = TextAlign.Center
-                    )
-
-                    OutlinedTextField(
-                        value = codeInput,
-                        onValueChange = { codeInput = it.filter(Char::isDigit).take(6); errMsg = null },
-                        label = { Text("6-Digit OTP") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        singleLine = true,
-                        shape = RoundedCornerShape(16.dp),
-                        colors = appleFieldColors(),
-                        modifier = Modifier.fillMaxWidth().testTag("auth_otp_input")
-                    )
-
-                    if (errMsg != null) AuthErrorBox(errMsg.orEmpty())
-
-                    Button(
-                        shape = RoundedCornerShape(16.dp),
-                        elevation = ButtonDefaults.buttonElevation(defaultElevation = 10.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue, contentColor = Color.White),
-                        modifier = Modifier.fillMaxWidth().height(54.dp).testTag("auth_otp_verify_button"),
-                        onClick = {
-                            when {
-                                secondsLeft <= 0 -> errMsg = "OTP expired. Tap Resend Code."
-                                codeInput.trim() != otpCode -> errMsg = "Incorrect 6-digit OTP code."
-                                else -> errMsg = onVerified()
-                            }
-                        }
-                    ) {
-                        Text("Verify OTP", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold))
-                    }
-
-                    TextButton(
-                        onClick = {
-                            codeInput = ""
-                            errMsg = null
-                            onResend()
-                        },
-                        modifier = Modifier.height(48.dp)
-                    ) {
-                        Icon(Icons.Outlined.Refresh, null, Modifier.size(16.dp), tint = LuminousCyan)
-                        Spacer(Modifier.width(4.dp))
-                        Text("Resend Code", color = LuminousCyan)
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun ForgotEmailScreen(
-    onBack: () -> Unit,
-    onSendOtp: (String) -> String?
-) {
-    BackHandler(onBack = onBack)
-
-    var email by remember { mutableStateOf("") }
-    var errMsg by remember { mutableStateOf<String?>(null) }
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .windowInsetsPadding(WindowInsets.safeDrawing)
-            .padding(horizontal = 20.dp, vertical = 14.dp)
-    ) {
-        AuthTopBackButton(onBack)
-        Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-            AppleCardShell {
-                Column(
-                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 28.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(14.dp)
-                ) {
-                    Text("Recover Account", style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold), color = AppleTextPrimary)
-                    Text(
-                        "Enter the email registered to your account to receive an OTP.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = AppleTextSecondary,
-                        textAlign = TextAlign.Center
-                    )
-                    OutlinedTextField(
-                        value = email,
-                        onValueChange = { email = it.trim(); errMsg = null },
-                        label = { Text("Email") },
-                        leadingIcon = { Icon(Icons.Outlined.Email, null, tint = AppleTextSecondary, modifier = Modifier.size(20.dp)) },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
-                        singleLine = true,
-                        shape = RoundedCornerShape(16.dp),
-                        colors = appleFieldColors(),
-                        modifier = Modifier.fillMaxWidth().testTag("forgot_email_input")
-                    )
-                    if (errMsg != null) AuthErrorBox(errMsg.orEmpty())
-                    Button(
-                        shape = RoundedCornerShape(16.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue, contentColor = Color.White),
-                        modifier = Modifier.fillMaxWidth().height(54.dp).testTag("forgot_send_otp_button"),
-                        onClick = {
-                            errMsg = AccountValidator.validateEmail(email) ?: onSendOtp(email)
-                        }
-                    ) {
-                        Text("Send OTP", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold))
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun ForgotResetScreen(
-    currentUsername: String,
-    onBack: () -> Unit,
-    onConfirmReset: (newUsername: String?, newPassword: String) -> String?
-) {
-    BackHandler(onBack = onBack)
-
-    var newUsername by remember(currentUsername) { mutableStateOf(currentUsername) }
-    var newPassword by remember { mutableStateOf("") }
-    var confirmPassword by remember { mutableStateOf("") }
-    var showPassword by remember { mutableStateOf(false) }
-    var errMsg by remember { mutableStateOf<String?>(null) }
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .windowInsetsPadding(WindowInsets.safeDrawing)
-            .padding(horizontal = 20.dp, vertical = 14.dp)
-    ) {
-        AuthTopBackButton(onBack)
-        Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-            AppleCardShell {
-                Column(
-                    modifier = Modifier
-                        .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 24.dp, vertical = 28.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Text("Reset Account", style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold), color = AppleTextPrimary)
-                    Text(
-                        "OTP verified! Update your username or set a new password.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = StatusRunning,
-                        textAlign = TextAlign.Center
-                    )
-                    OutlinedTextField(
-                        value = newUsername,
-                        onValueChange = { newUsername = it.take(20); errMsg = null },
-                        label = { Text("Username") },
-                        leadingIcon = { Icon(Icons.Outlined.AlternateEmail, null, tint = AppleTextSecondary, modifier = Modifier.size(20.dp)) },
-                        singleLine = true,
-                        shape = RoundedCornerShape(16.dp),
-                        colors = appleFieldColors(),
-                        modifier = Modifier.fillMaxWidth().testTag("reset_username_input")
-                    )
-                    OutlinedTextField(
-                        value = newPassword,
-                        onValueChange = { newPassword = it; errMsg = null },
-                        label = { Text("New Password") },
-                        leadingIcon = { Icon(Icons.Outlined.Lock, null, tint = AppleTextSecondary, modifier = Modifier.size(20.dp)) },
-                        trailingIcon = {
-                            IconButton(onClick = { showPassword = !showPassword }) {
-                                Icon(
-                                    if (showPassword) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
-                                    contentDescription = if (showPassword) "Hide password" else "Show password",
-                                    tint = AppleTextSecondary
-                                )
-                            }
-                        },
-                        visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
-                        singleLine = true,
-                        shape = RoundedCornerShape(16.dp),
-                        colors = appleFieldColors(),
-                        modifier = Modifier.fillMaxWidth().testTag("reset_password_input")
-                    )
-                    OutlinedTextField(
-                        value = confirmPassword,
-                        onValueChange = { confirmPassword = it; errMsg = null },
-                        label = { Text("Confirm New Password") },
-                        leadingIcon = { Icon(Icons.Outlined.Lock, null, tint = AppleTextSecondary, modifier = Modifier.size(20.dp)) },
-                        visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
-                        singleLine = true,
-                        shape = RoundedCornerShape(16.dp),
-                        colors = appleFieldColors(),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    if (errMsg != null) AuthErrorBox(errMsg.orEmpty())
-                    Button(
-                        shape = RoundedCornerShape(16.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue, contentColor = Color.White),
-                        modifier = Modifier.fillMaxWidth().height(54.dp).testTag("reset_submit_button"),
-                        onClick = {
-                            if (newPassword != confirmPassword) {
-                                errMsg = "Passwords do not match."
-                            } else {
-                                errMsg = onConfirmReset(newUsername, newPassword)
-                            }
-                        }
-                    ) {
-                        Text("Save & Sign In", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold))
                     }
                 }
             }
@@ -1031,6 +933,8 @@ private fun GoogleChooseUsernameScreen(
 ) {
     var username by remember { mutableStateOf("") }
     var errMsg by remember { mutableStateOf<String?>(null) }
+    val usernameCheck = remember(username) { AccountValidator.validateUsername(username) }
+    val continueInteraction = remember { MutableInteractionSource() }
 
     Box(
         modifier = Modifier
@@ -1045,18 +949,43 @@ private fun GoogleChooseUsernameScreen(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                Text("Choose Username", style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold), color = AppleTextPrimary)
-                Text(
-                    "Set a username for $email. You will only be asked once.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = AppleTextSecondary,
-                    textAlign = TextAlign.Center
-                )
+                Text("Username", style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold), color = AppleTextPrimary)
+                if (email.isNotBlank()) {
+                    Text(
+                        email,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = AppleTextSecondary,
+                        textAlign = TextAlign.Center
+                    )
+                }
                 OutlinedTextField(
                     value = username,
                     onValueChange = { username = it.take(20); errMsg = null },
                     label = { Text("Username") },
                     leadingIcon = { Icon(Icons.Outlined.AlternateEmail, null, tint = AppleTextSecondary, modifier = Modifier.size(20.dp)) },
+                    isError = username.isNotBlank() && !usernameCheck.valid,
+                    supportingText = {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text(
+                                text = when {
+                                    username.isEmpty() -> "3–20 chars (A-Z, 0-9, max 1 '_')"
+                                    !usernameCheck.valid -> usernameCheck.error.orEmpty()
+                                    else -> "Valid username"
+                                },
+                                color = when {
+                                    username.isEmpty() -> AppleTextSecondary
+                                    !usernameCheck.valid -> StatusError
+                                    else -> com.example.ui.theme.StatusRunning
+                                },
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                            Text(
+                                text = "${username.length}/20",
+                                color = if (username.length in 3..20 && usernameCheck.valid) com.example.ui.theme.StatusRunning else AppleTextSecondary,
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        }
+                    },
                     singleLine = true,
                     shape = RoundedCornerShape(16.dp),
                     colors = appleFieldColors(),
@@ -1064,44 +993,21 @@ private fun GoogleChooseUsernameScreen(
                 )
                 if (errMsg != null) AuthErrorBox(errMsg.orEmpty())
                 Button(
-                    shape = RoundedCornerShape(16.dp),
+                    shape = RoundedCornerShape(18.dp),
+                    interactionSource = continueInteraction,
                     colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue, contentColor = Color.White),
-                    modifier = Modifier.fillMaxWidth().height(54.dp).testTag("google_username_save_button"),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(54.dp)
+                        .applePressScale(continueInteraction)
+                        .testTag("google_username_save_button"),
                     onClick = {
-                        val check = AccountValidator.validateUsername(username)
-                        errMsg = if (!check.valid) check.error else onSaveUsername(username)
+                        errMsg = if (!usernameCheck.valid) usernameCheck.error else onSaveUsername(username)
                     }
                 ) {
                     Text("Continue", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold))
                 }
             }
-        }
-    }
-}
-
-@Composable
-private fun SegmentPill(
-    label: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    Surface(
-        onClick = onClick,
-        shape = RoundedCornerShape(12.dp),
-        color = if (selected) Color(0xFF233045) else Color.Transparent,
-        shadowElevation = if (selected) 6.dp else 0.dp,
-        border = if (selected) BorderStroke(1.dp, Color.White.copy(alpha = 0.16f)) else null,
-        modifier = modifier.height(48.dp)
-    ) {
-        Box(contentAlignment = Alignment.Center) {
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelLarge.copy(
-                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
-                ),
-                color = if (selected) AppleTextPrimary else AppleTextSecondary
-            )
         }
     }
 }
@@ -1114,53 +1020,169 @@ fun AppEmailAuthDialog(
     val context = LocalContext.current
     val store = remember { AppAccountStore(context.applicationContext) }
     var isRegisterMode by remember { mutableStateOf(false) }
-    var identifier by remember { mutableStateOf("") }
     var username by remember { mutableStateOf("") }
     var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
+    var confirmPassword by remember { mutableStateOf("") }
+    var captchaText by remember { mutableStateOf(AccountValidator.generateCaptcha()) }
+    var captchaInput by remember { mutableStateOf("") }
     var errMsg by remember { mutableStateOf<String?>(null) }
+
+    val usernameCheck = remember(username) { AccountValidator.validateUsername(username) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        shape = RoundedCornerShape(26.dp),
+        shape = RoundedCornerShape(28.dp),
         containerColor = Color(0xFF151C28),
-        title = { Text(if (isRegisterMode) "Sign Up" else "Sign In", fontWeight = FontWeight.Bold) },
+        title = {
+            Text(
+                if (isRegisterMode) "Register" else "Sign In",
+                fontWeight = FontWeight.Bold,
+                color = AppleTextPrimary
+            )
+        },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Surface(shape = RoundedCornerShape(14.dp), color = Color(0xFF0C121B), modifier = Modifier.fillMaxWidth()) {
-                    Row(Modifier.padding(4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        SegmentPill("Sign In", !isRegisterMode, { isRegisterMode = false; errMsg = null }, Modifier.weight(1f))
-                        SegmentPill("Sign Up", isRegisterMode, { isRegisterMode = true; errMsg = null }, Modifier.weight(1f))
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                AppleSlidingSegmentedControl(
+                    leftLabel = "Sign In",
+                    rightLabel = "Register",
+                    isRightSelected = isRegisterMode,
+                    onSelectRight = {
+                        isRegisterMode = it
+                        errMsg = null
+                        if (it) {
+                            captchaText = AccountValidator.generateCaptcha()
+                            captchaInput = ""
+                        }
                     }
-                }
+                )
+                OutlinedTextField(
+                    value = username,
+                    onValueChange = { username = it.take(if (isRegisterMode) 20 else 64); errMsg = null },
+                    label = { Text(if (isRegisterMode) "Username" else "Username or Email") },
+                    isError = isRegisterMode && username.isNotBlank() && !usernameCheck.valid,
+                    supportingText = if (isRegisterMode) {
+                        {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text(
+                                    if (username.isNotBlank() && !usernameCheck.valid) usernameCheck.error.orEmpty() else "3–20 chars",
+                                    color = if (username.isNotBlank() && !usernameCheck.valid) StatusError else AppleTextSecondary,
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                                Text("${username.length}/20", color = AppleTextSecondary, style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    } else null,
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    colors = appleFieldColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
                 if (isRegisterMode) {
-                    OutlinedTextField(value = username, onValueChange = { username = it.take(20) }, label = { Text("Username") }, singleLine = true, shape = RoundedCornerShape(14.dp))
-                    OutlinedTextField(value = email, onValueChange = { email = it.trim() }, label = { Text("Email") }, singleLine = true, shape = RoundedCornerShape(14.dp))
-                } else {
-                    OutlinedTextField(value = identifier, onValueChange = { identifier = it.trim() }, label = { Text("Email or Username") }, singleLine = true, shape = RoundedCornerShape(14.dp))
+                    OutlinedTextField(
+                        value = email,
+                        onValueChange = { email = it.trim(); errMsg = null },
+                        label = { Text("Email") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        colors = appleFieldColors(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
                 }
-                OutlinedTextField(value = password, onValueChange = { password = it }, label = { Text("Password") }, visualTransformation = PasswordVisualTransformation(), singleLine = true, shape = RoundedCornerShape(14.dp))
-                if (errMsg != null) Text(errMsg.orEmpty(), style = MaterialTheme.typography.bodySmall, color = StatusError)
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it; errMsg = null },
+                    label = { Text("Password") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    colors = appleFieldColors(),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (isRegisterMode) {
+                    OutlinedTextField(
+                        value = confirmPassword,
+                        onValueChange = { confirmPassword = it; errMsg = null },
+                        label = { Text("Confirm Password") },
+                        visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        colors = appleFieldColors(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        AuthCaptchaCanvas(
+                            code = captchaText,
+                            modifier = Modifier.weight(1f).height(52.dp)
+                        )
+                        IconButton(onClick = {
+                            captchaText = AccountValidator.generateCaptcha()
+                            captchaInput = ""
+                        }) {
+                            Icon(Icons.Outlined.Refresh, contentDescription = "Refresh CAPTCHA", tint = LuminousCyan)
+                        }
+                    }
+                    OutlinedTextField(
+                        value = captchaInput,
+                        onValueChange = { captchaInput = it.uppercase().take(6); errMsg = null },
+                        label = { Text("CAPTCHA") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        colors = appleFieldColors(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                if (errMsg != null) AuthErrorBox(errMsg.orEmpty())
             }
         },
         confirmButton = {
             Button(
                 shape = RoundedCornerShape(14.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue),
+                colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue, contentColor = Color.White),
                 modifier = Modifier.height(48.dp),
                 onClick = {
+                    if (isRegisterMode) {
+                        if (!usernameCheck.valid) {
+                            errMsg = usernameCheck.error ?: "Invalid username."
+                            return@Button
+                        }
+                        val eErr = AccountValidator.validateEmail(email)
+                        if (eErr != null) {
+                            errMsg = eErr
+                            return@Button
+                        }
+                        if (password != confirmPassword) {
+                            errMsg = "Passwords do not match."
+                            return@Button
+                        }
+                        if (!captchaInput.trim().equals(captchaText, ignoreCase = true)) {
+                            errMsg = "CAPTCHA does not match."
+                            captchaText = AccountValidator.generateCaptcha()
+                            captchaInput = ""
+                            return@Button
+                        }
+                    }
                     val res = if (isRegisterMode) {
-                        store.registerAfterOtp(username, email, password)
+                        store.registerLocal(username, email, password)
                     } else {
-                        store.signIn(identifier, password)
+                        store.signInLocal(username, password)
                     }
                     res.onSuccess { onAuthenticated() }
                         .onFailure { errMsg = it.message }
                 }
-            ) { Text(if (isRegisterMode) "Create Account" else "Sign In") }
+            ) { Text(if (isRegisterMode) "Register" else "Sign In") }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss, modifier = Modifier.height(48.dp)) { Text("Cancel") }
+            TextButton(onClick = onDismiss, modifier = Modifier.height(48.dp)) {
+                Text("Cancel", color = AppleTextSecondary)
+            }
         }
     )
 }

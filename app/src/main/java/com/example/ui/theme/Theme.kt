@@ -2,10 +2,12 @@ package com.example.ui.theme
 
 import android.app.Activity
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalView
@@ -70,7 +72,10 @@ fun MoonVMTheme(
     MaterialTheme(
         colorScheme = MoonVmDarkColorScheme,
         typography = MoonVmTypography,
-        shapes = MoonVmShapes,
-        content = content
-    )
+        shapes = MoonVmShapes
+    ) {
+        CompositionLocalProvider(LocalContentColor provides TextPrimary) {
+            content()
+        }
+    }
 }

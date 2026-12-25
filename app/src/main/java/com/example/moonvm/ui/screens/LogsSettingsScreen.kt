@@ -196,6 +196,9 @@ fun SystemLogsScreen(viewModel: MoonVmViewModel) {
 @Composable
 fun SettingsScreen(
     viewModel: MoonVmViewModel,
+    accountStore: com.example.moonvm.auth.AppAccountStore,
+    activeUid: String,
+    isGoogleAccount: Boolean,
     userEmail: String,
     userName: String,
     onSignOut: () -> Unit,
@@ -220,6 +223,7 @@ fun SettingsScreen(
     var scriptIdx by remember { mutableIntStateOf(0) }
 
     var showAppSignInDialog by remember { mutableStateOf(false) }
+    var showEditAccountDialog by remember { mutableStateOf(false) }
     var showDeleteAccountDialog by remember { mutableStateOf(false) }
     var showKillAllDialog by remember { mutableStateOf(false) }
 
@@ -242,30 +246,43 @@ fun SettingsScreen(
         )
 
         GlassCard(modifier = Modifier.fillMaxWidth()) {
-            Text("App Account (Sign In / Out)", style = MaterialTheme.typography.titleMedium)
+            Text("App Account", style = MaterialTheme.typography.titleMedium, color = com.example.ui.theme.TextPrimary)
             Spacer(Modifier.height(4.dp))
-            Text(userName.ifBlank { "MoonVM Operator" }, style = MaterialTheme.typography.bodyMedium)
-            Text(userEmail, style = MaterialTheme.typography.labelSmall, color = LuminousCyan)
+            Text(userName.ifBlank { "MoonVM User" }, style = MaterialTheme.typography.bodyMedium, color = com.example.ui.theme.TextPrimary)
+            if (userEmail.isNotBlank()) {
+                Text(userEmail, style = MaterialTheme.typography.labelSmall, color = LuminousCyan)
+            }
+            Text(
+                if (isGoogleAccount) "Google Account" else "Local Account",
+                style = MaterialTheme.typography.labelSmall,
+                color = TextSecondary
+            )
             Spacer(Modifier.height(10.dp))
             Row(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Button(
+                    onClick = { showEditAccountDialog = true },
+                    colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue, contentColor = Color.White),
+                    modifier = Modifier.height(48.dp).testTag("settings_edit_account_button")
+                ) {
+                    Text("Edit Profile")
+                }
+                OutlinedButton(
                     onClick = { showAppSignInDialog = true },
-                    colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue),
                     modifier = Modifier.height(48.dp).testTag("settings_sign_in_button")
                 ) {
-                    Icon(Icons.AutoMirrored.Outlined.Login, null, Modifier.size(16.dp))
+                    Icon(Icons.AutoMirrored.Outlined.Login, null, Modifier.size(16.dp), tint = LuminousCyan)
                     Spacer(Modifier.width(6.dp))
-                    Text("Sign In / Switch")
+                    Text("Switch", color = com.example.ui.theme.TextPrimary)
                 }
                 OutlinedButton(onClick = { viewModel.setShowWizard(true) }, modifier = Modifier.height(48.dp)) {
-                    Icon(Icons.Outlined.RocketLaunch, null, Modifier.size(16.dp))
+                    Icon(Icons.Outlined.RocketLaunch, null, Modifier.size(16.dp), tint = LuminousCyan)
                     Spacer(Modifier.width(6.dp))
-                    Text("Run Setup Wizard")
+                    Text("Setup Wizard", color = com.example.ui.theme.TextPrimary)
                 }
-                OutlinedButton(onClick = onSignOut, modifier = Modifier.height(48.dp)) {
+                OutlinedButton(onClick = onSignOut, modifier = Modifier.height(48.dp).testTag("settings_sign_out_button")) {
                     Icon(Icons.AutoMirrored.Outlined.Logout, null, Modifier.size(16.dp), tint = StatusWarning)
                     Spacer(Modifier.width(6.dp))
                     Text("Sign Out", color = StatusWarning)
@@ -279,6 +296,18 @@ fun SettingsScreen(
                     Text("Delete Account", color = StatusError)
                 }
             }
+        }
+
+        if (showEditAccountDialog) {
+            EditAppAccountDialog(
+                accountStore = accountStore,
+                activeUid = activeUid,
+                isGoogleAccount = isGoogleAccount,
+                currentUsername = userName,
+                currentEmail = userEmail,
+                onDismiss = { showEditAccountDialog = false },
+                onNotify = { viewModel.notify(it) }
+            )
         }
 
         // VM Guest Accounts (root / administrator / user inside Virtual Machines — NOT app login)
@@ -503,20 +532,30 @@ fun SettingsScreen(
     if (showDeleteAccountDialog) {
         AlertDialog(
             onDismissRequest = { showDeleteAccountDialog = false },
-            title = { Text("Delete Signed-In Account?") },
-            text = { Text("Permanently deletes '$userEmail' from Firebase Auth and signs you out. This action cannot be undone.") },
+            shape = RoundedCornerShape(26.dp),
+            containerColor = Color(0xFF151C28),
+            title = { Text("Delete Account?", color = com.example.ui.theme.TextPrimary) },
+            text = {
+                Text(
+                    if (isGoogleAccount) "Permanently deletes '$userEmail' from Firebase Auth and signs you out."
+                    else "Permanently deletes local account '@$userName' from this device and signs you out.",
+                    color = TextSecondary
+                )
+            },
             confirmButton = {
                 Button(
                     onClick = {
                         showDeleteAccountDialog = false
                         onDeleteFirebaseAccount()
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = StatusError),
+                    colors = ButtonDefaults.buttonColors(containerColor = StatusError, contentColor = Color.White),
                     modifier = Modifier.height(48.dp)
-                ) { Text("Delete Permanently") }
+                ) { Text("Delete") }
             },
             dismissButton = {
-                TextButton(onClick = { showDeleteAccountDialog = false }, modifier = Modifier.height(48.dp)) { Text("Cancel") }
+                TextButton(onClick = { showDeleteAccountDialog = false }, modifier = Modifier.height(48.dp)) {
+                    Text("Cancel", color = TextSecondary)
+                }
             }
         )
     }
@@ -524,21 +563,229 @@ fun SettingsScreen(
     if (showKillAllDialog) {
         AlertDialog(
             onDismissRequest = { showKillAllDialog = false },
-            title = { Text("Kill All & Exit MoonVM?") },
-            text = { Text("All running VMs, Termux server/QEMU/PulseAudio processes, audio stream, and background service will be terminated and MoonVM will close.") },
+            shape = RoundedCornerShape(26.dp),
+            containerColor = Color(0xFF151C28),
+            title = { Text("Kill All & Exit MoonVM?", color = com.example.ui.theme.TextPrimary) },
+            text = {
+                Text(
+                    "All running VMs, Termux server/QEMU/PulseAudio processes, audio stream, and background service will be terminated and MoonVM will close.",
+                    color = TextSecondary
+                )
+            },
             confirmButton = {
                 Button(
                     onClick = {
                         showKillAllDialog = false
                         onKillAllExit()
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = StatusError),
+                    colors = ButtonDefaults.buttonColors(containerColor = StatusError, contentColor = Color.White),
                     modifier = Modifier.height(48.dp)
                 ) { Text("Kill All & Exit") }
             },
             dismissButton = {
-                TextButton(onClick = { showKillAllDialog = false }, modifier = Modifier.height(48.dp)) { Text("Cancel") }
+                TextButton(onClick = { showKillAllDialog = false }, modifier = Modifier.height(48.dp)) {
+                    Text("Cancel", color = TextSecondary)
+                }
             }
         )
     }
+}
+
+@Composable
+private fun EditAppAccountDialog(
+    accountStore: com.example.moonvm.auth.AppAccountStore,
+    activeUid: String,
+    isGoogleAccount: Boolean,
+    currentUsername: String,
+    currentEmail: String,
+    onDismiss: () -> Unit,
+    onNotify: (String) -> Unit
+) {
+    var tab by remember { mutableIntStateOf(0) } // 0=Username, 1=Password, 2=Email
+    var newUsername by remember { mutableStateOf(currentUsername) }
+    var currentPassword by remember { mutableStateOf("") }
+    var newPassword by remember { mutableStateOf("") }
+    var confirmPassword by remember { mutableStateOf("") }
+    var newEmail by remember { mutableStateOf(currentEmail) }
+    var emailOtp by remember { mutableStateOf<String?>(null) }
+    var emailOtpInput by remember { mutableStateOf("") }
+    var errMsg by remember { mutableStateOf<String?>(null) }
+
+    val uCheck = remember(newUsername) { com.example.moonvm.auth.AccountValidator.validateUsername(newUsername) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(26.dp),
+        containerColor = Color(0xFF151C28),
+        title = { Text("Edit Profile", color = com.example.ui.theme.TextPrimary) },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    FilterChip(selected = tab == 0, onClick = { tab = 0; errMsg = null }, label = { Text("Username") })
+                    if (!isGoogleAccount) {
+                        FilterChip(selected = tab == 1, onClick = { tab = 1; errMsg = null }, label = { Text("Password") })
+                        FilterChip(selected = tab == 2, onClick = { tab = 2; errMsg = null }, label = { Text("Email") })
+                    }
+                }
+
+                when (tab) {
+                    0 -> {
+                        OutlinedTextField(
+                            value = newUsername,
+                            onValueChange = { newUsername = it.take(20); errMsg = null },
+                            label = { Text("New Username") },
+                            isError = newUsername.isNotBlank() && !uCheck.valid,
+                            supportingText = {
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Text(
+                                        if (newUsername.isNotBlank() && !uCheck.valid) uCheck.error.orEmpty() else "3–20 chars",
+                                        color = if (newUsername.isNotBlank() && !uCheck.valid) StatusError else TextSecondary
+                                    )
+                                    Text("${newUsername.length}/20", color = TextSecondary)
+                                }
+                            },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    1 -> {
+                        OutlinedTextField(
+                            value = currentPassword,
+                            onValueChange = { currentPassword = it; errMsg = null },
+                            label = { Text("Current Password") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = newPassword,
+                            onValueChange = { newPassword = it; errMsg = null },
+                            label = { Text("New Password (min 6)") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = confirmPassword,
+                            onValueChange = { confirmPassword = it; errMsg = null },
+                            label = { Text("Confirm New Password") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    2 -> {
+                        OutlinedTextField(
+                            value = newEmail,
+                            onValueChange = { newEmail = it.trim(); emailOtp = null; emailOtpInput = ""; errMsg = null },
+                            label = { Text("New Email") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        if (emailOtp != null) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = TerminalBackground,
+                                border = BorderStroke(1.dp, LuminousCyan.copy(alpha = 0.5f)),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(10.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    Text("LOCAL CONFIRMATION CODE", style = MaterialTheme.typography.labelSmall, color = TextMuted)
+                                    Text(
+                                        emailOtp.orEmpty(),
+                                        style = MaterialTheme.typography.titleLarge.copy(fontFamily = JetBrainsMonoFamily),
+                                        color = LuminousCyan
+                                    )
+                                    Text(
+                                        "No SMTP server configured — enter this code to confirm.",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = TextSecondary
+                                    )
+                                }
+                            }
+                            OutlinedTextField(
+                                value = emailOtpInput,
+                                onValueChange = { emailOtpInput = it.filter(Char::isDigit).take(6); errMsg = null },
+                                label = { Text("Enter 6-digit OTP") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    }
+                }
+
+                if (errMsg != null) {
+                    Text(errMsg.orEmpty(), style = MaterialTheme.typography.bodySmall, color = StatusError)
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue, contentColor = Color.White),
+                modifier = Modifier.height(48.dp),
+                onClick = {
+                    when (tab) {
+                        0 -> {
+                            accountStore.updateUsername(activeUid, newUsername)
+                                .onSuccess {
+                                    onNotify("Username updated to @${it.username}")
+                                    onDismiss()
+                                }
+                                .onFailure { errMsg = it.message }
+                        }
+                        1 -> {
+                            if (newPassword != confirmPassword) {
+                                errMsg = "Passwords do not match."
+                                return@Button
+                            }
+                            accountStore.updatePassword(activeUid, currentPassword, newPassword)
+                                .onSuccess {
+                                    onNotify("Password updated")
+                                    onDismiss()
+                                }
+                                .onFailure { errMsg = it.message }
+                        }
+                        2 -> {
+                            val eErr = com.example.moonvm.auth.AccountValidator.validateEmail(newEmail)
+                            if (eErr != null) {
+                                errMsg = eErr
+                                return@Button
+                            }
+                            if (emailOtp == null) {
+                                emailOtp = accountStore.generateEmailOtp()
+                                errMsg = null
+                                return@Button
+                            }
+                            if (emailOtpInput.trim() != emailOtp) {
+                                errMsg = "Incorrect verification code."
+                                return@Button
+                            }
+                            accountStore.updateEmail(activeUid, newEmail)
+                                .onSuccess {
+                                    onNotify("Email updated to ${it.email}")
+                                    onDismiss()
+                                }
+                                .onFailure { errMsg = it.message }
+                        }
+                    }
+                }
+            ) {
+                Text(if (tab == 2 && emailOtp == null) "Send Code" else "Save")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, modifier = Modifier.height(48.dp)) {
+                Text("Cancel", color = TextSecondary)
+            }
+        }
+    )
 }
