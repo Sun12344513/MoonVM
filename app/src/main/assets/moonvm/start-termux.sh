@@ -23,6 +23,26 @@ if [ ! -f "$SERVER_JS" ] && [ -f "$REPO_SERVER" ]; then
   cp "$REPO_SERVER" "$SERVER_JS"
 fi
 
+FORCE_RESTART=0
+if [ "${1:-}" = "--restart" ]; then
+  FORCE_RESTART=1
+fi
+
+if [ "$FORCE_RESTART" -eq 1 ]; then
+  echo "[MoonVM] Restarting Automation Server..."
+  if [ -f "$PID_FILE" ]; then
+    OLD_PID="$(cat "$PID_FILE" 2>/dev/null || true)"
+    if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
+      kill "$OLD_PID" 2>/dev/null || true
+    fi
+    rm -f "$PID_FILE"
+  fi
+  if command -v pkill >/dev/null 2>&1; then
+    pkill -f "moonvm-server.mjs" 2>/dev/null || true
+  fi
+  sleep 0.6
+fi
+
 if [ -f "$PID_FILE" ]; then
   EXISTING_PID="$(cat "$PID_FILE" 2>/dev/null || true)"
   if [ -n "$EXISTING_PID" ] && kill -0 "$EXISTING_PID" 2>/dev/null; then
@@ -36,7 +56,7 @@ if [ ! -f "$PID_FILE" ] && [ -f "$SERVER_JS" ] && command -v node >/dev/null 2>&
   nohup node "$SERVER_JS" > "$LOG_DIR/automation-server.log" 2>&1 &
   NEW_PID=$!
   echo "$NEW_PID" > "$PID_FILE"
-  for _ in 1 2 3 4 5 6 7 8; do
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
     if curl -fsS http://127.0.0.1:7788/api/health >/dev/null 2>&1; then
       echo "[MoonVM] Automation Server ONLINE at http://127.0.0.1:7788 (PID $NEW_PID)"
       break

@@ -248,9 +248,18 @@ fun DeployScreen(
                             )
                         }
 
+                        val isServerOutdated = serverStatus.authorized &&
+                            serverStatus.serverVersion != MoonVmViewModel.REQUIRED_SERVER_VERSION
+                        if (isServerOutdated) {
+                            Text(
+                                "Server v${serverStatus.serverVersion} outdated — auto-upgrades to v${MoonVmViewModel.REQUIRED_SERVER_VERSION} on Deploy",
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
+                                color = StatusWarning
+                            )
+                        }
                         if (serverStatus.authorized) {
                             Text(
-                                "git=${deployEnv.hasGit} • node=${deployEnv.hasNode} • py=${deployEnv.hasPython} • debian=${deployEnv.hasDebianRootfs} • docker=${deployEnv.hasDocker} • qemu=${deployEnv.hasQemu} • cf=${deployEnv.hasCloudflared}",
+                                "v${serverStatus.serverVersion} • git=${deployEnv.hasGit} • node=${deployEnv.hasNode} • py=${deployEnv.hasPython} • debian=${deployEnv.hasDebianRootfs} • docker=${deployEnv.hasDocker} • qemu=${deployEnv.hasQemu} • cf=${deployEnv.hasCloudflared}",
                                 style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
                                 color = TextSecondary
                             )
@@ -295,10 +304,28 @@ fun DeployScreen(
                                     }
                                 }
                                 OutlinedButton(
-                                    onClick = { viewModel.syncTermuxTokenFromActiveHost() },
-                                    modifier = Modifier.height(48.dp)
+                                    enabled = !deployBusy && !autoSetupState.running,
+                                    onClick = { viewModel.upgradeTermuxServerOverSsh() },
+                                    modifier = Modifier.height(48.dp).testTag("deploy_update_server_button")
                                 ) {
-                                    Text("Sync Server", color = LuminousCyan)
+                                    Text(
+                                        if (serverStatus.authorized && serverStatus.serverVersion != MoonVmViewModel.REQUIRED_SERVER_VERSION)
+                                            "Update Server"
+                                        else
+                                            "Sync Server",
+                                        color = LuminousCyan
+                                    )
+                                }
+                            }
+                            if (!hasSsh) {
+                                Button(
+                                    onClick = { viewModel.launchTermuxBootstrapDirect() },
+                                    colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue, contentColor = Color.White),
+                                    modifier = Modifier.height(48.dp).testTag("deploy_run_in_termux_button")
+                                ) {
+                                    Icon(Icons.Outlined.Terminal, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Run in Termux")
                                 }
                             }
                             OutlinedButton(
@@ -673,7 +700,7 @@ private fun DeploySummaryCard(
 ) {
     val pillColor = when (dep.status) {
         "RUNNING" -> StatusRunning
-        "CLONING", "INSTALLING", "BUILDING", "DEPLOYING" -> LuminousCyan
+        "CLONING", "PROVISIONING", "INSTALLING", "BUILDING", "DEPLOYING" -> LuminousCyan
         "ERROR" -> StatusError
         else -> TextSecondary
     }

@@ -174,7 +174,7 @@ fun DeployControlConsole(
 
     val statusColor = when (deploy.status) {
         "RUNNING" -> StatusRunning
-        "CLONING", "INSTALLING", "BUILDING", "DEPLOYING" -> LuminousCyan
+        "CLONING", "PROVISIONING", "INSTALLING", "BUILDING", "DEPLOYING" -> LuminousCyan
         "ERROR" -> StatusError
         else -> TextSecondary
     }

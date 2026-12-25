@@ -217,6 +217,49 @@ class TermuxAutoSetupRunner(
         }
     }
 
+    /** Force-restart moonvm-server.mjs (replacing stale versions) and read back the Bearer token. */
+    suspend fun restartServerAndReadToken(cfg: SshConnectionConfig): Result<String> {
+        setRunning(true, "Upgrading & restarting Local Automation Server...")
+        setStep("start", AutoStepStatus.RUNNING, "Restarting ~/MoonVM/scripts/start-termux.sh --restart...")
+        log("$ bash ~/MoonVM/scripts/start-termux.sh --restart")
+
+        val restartCmd = buildString {
+            append("if [ -f \"\$HOME/MoonVM/scripts/start-termux.sh\" ]; then ")
+            append("bash \"\$HOME/MoonVM/scripts/start-termux.sh\" --restart; ")
+            append("else echo \"[ERROR] start-termux.sh missing. Run step 2 first.\"; exit 1; fi; ")
+            append("for i in 1 2 3 4 5 6 7 8 9 10; do ")
+            append("curl -fsS http://127.0.0.1:7788/api/health >/dev/null 2>&1 && break; sleep 0.5; done; ")
+            append("if ! curl -fsS http://127.0.0.1:7788/api/health; then ")
+            append("echo \"\"; echo \"[ERROR] Server failed health check on 127.0.0.1:7788\"; ")
+            append("tail -n 20 \"\$HOME/MoonVM/logs/automation-server.log\" 2>/dev/null || true; exit 1; fi; ")
+            append("echo \"\"; ")
+            append("TOKEN_FILE=\"\$HOME/MoonVM/config/server.token\"; ")
+            append("if [ -f \"\$TOKEN_FILE\" ]; then echo \"MOONVM_TOKEN=\$(cat \"\$TOKEN_FILE\")\"; else exit 2; fi")
+        }
+
+        var capturedToken = ""
+        val res = sshManager.execCommandStreaming(cfg, restartCmd) { line ->
+            if (line.startsWith("MOONVM_TOKEN=")) {
+                capturedToken = line.removePrefix("MOONVM_TOKEN=").trim()
+                log("[OK] Bearer token retrieved after restart (length ${capturedToken.length})")
+            } else {
+                log(line)
+            }
+        }
+
+        return if (res.isSuccess && capturedToken.isNotBlank()) {
+            setStep("start", AutoStepStatus.OK, "Upgraded & online at 127.0.0.1:7788")
+            setRunning(false)
+            Result.success(capturedToken)
+        } else {
+            val msg = res.exceptionOrNull()?.message ?: "Server restarted but token file was missing"
+            log("[FAILED] $msg")
+            setStep("start", AutoStepStatus.ERROR, msg.take(120))
+            setRunning(false, error = msg)
+            Result.failure(IllegalStateException(msg))
+        }
+    }
+
     /** Stop the Local Automation Server cleanly without killing running VMs. */
     suspend fun stopServer(cfg: SshConnectionConfig): Result<Unit> {
         setRunning(true, "Stopping Automation Server...")

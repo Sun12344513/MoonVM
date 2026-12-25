@@ -1142,7 +1142,7 @@ const server = http.createServer(async (req, res) => {
 
   try {
     if (req.method === 'GET' && p === '/api/health') {
-      return sendJson(res, 200, { ok: true, server: 'moonvm-automation', version: '2.0.0', tokenRequired: true });
+      return sendJson(res, 200, { ok: true, server: 'moonvm-automation', version: '2.2.0', tokenRequired: true });
     }
 
     if (req.method === 'GET' && p === '/api/system') {
@@ -1683,6 +1683,283 @@ const server = http.createServer(async (req, res) => {
       return [];
     }
 
+    function getDeploySshKeyPaths() {
+      const priv = path.join(DIRS.config, 'deploy_root_ed25519');
+      const pub = priv + '.pub';
+      return { priv, pub };
+    }
+
+    function ensureDeploySshKeyPair(dep) {
+      const { priv, pub } = getDeploySshKeyPaths();
+      if (fs.existsSync(priv) && fs.existsSync(pub)) {
+        return { priv, pubKey: fs.readFileSync(pub, 'utf8').trim() };
+      }
+      const keygen = whichBinary('ssh-keygen');
+      if (!keygen) throw new Error('ssh-keygen not installed on Termux. Install openssh first.');
+      appendDeployLog(dep, 'Generating dedicated root VM SSH keypair...', 'SYSTEM', 'INFO');
+      execFileSync(keygen, ['-t', 'ed25519', '-N', '', '-f', priv, '-C', 'moonvm-deploy-root'], { stdio: 'ignore' });
+      fs.chmodSync(priv, 0o600);
+      return { priv, pubKey: fs.readFileSync(pub, 'utf8').trim() };
+    }
+
+    function findIsoTool() {
+      return whichBinary('xorriso') || whichBinary('genisoimage') || whichBinary('mkisofs') || null;
+    }
+
+    function buildDeployRootSeedIso(vmId, pubKey) {
+      const isoTool = findIsoTool();
+      if (!isoTool) throw new Error('xorriso/genisoimage/mkisofs is missing — cannot build cloud-init seed ISO.');
+      const seedDir = path.join(DIRS.tmp, `seed_deploy_${safeId(vmId)}`);
+      fs.rmSync(seedDir, { recursive: true, force: true });
+      fs.mkdirSync(seedDir, { recursive: true });
+      const metaData = `instance-id: moonvm-deploy-${safeId(vmId)}\nlocal-hostname: moonvm-root\n`;
+      const userData = [
+        '#cloud-config',
+        'disable_root: false',
+        'ssh_pwauth: false',
+        'users:',
+        '  - name: root',
+        '    ssh_authorized_keys:',
+        `      - ${pubKey}`,
+        'package_update: true',
+        'packages:',
+        '  - docker.io',
+        '  - git',
+        '  - curl',
+        '  - ca-certificates',
+        '  - nodejs',
+        '  - npm',
+        '  - python3',
+        '  - python3-pip',
+        'runcmd:',
+        '  - [ /bin/bash, -lc, "systemctl enable --now docker || service docker start || true" ]',
+        '  - [ /bin/bash, -lc, "if ! command -v docker-compose >/dev/null 2>&1; then apt-get install -y docker-compose-v2 || apt-get install -y docker-compose || true; fi" ]',
+        '  - [ /bin/bash, -lc, "ARCH=$(uname -m); CF_ARCH=arm64; [ \"$ARCH\" = \"x86_64\" ] && CF_ARCH=amd64; if ! command -v cloudflared >/dev/null 2>&1; then curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${CF_ARCH} -o /usr/local/bin/cloudflared && chmod +x /usr/local/bin/cloudflared || true; fi" ]',
+        '  - [ /bin/bash, -lc, "mkdir -p /root/deploys && echo READY > /var/lib/moonvm-deploy-ready" ]',
+      ].join('\n') + '\n';
+      fs.writeFileSync(path.join(seedDir, 'meta-data'), metaData, 'utf8');
+      fs.writeFileSync(path.join(seedDir, 'user-data'), userData, 'utf8');
+      const outIso = path.join(DIRS.config, `cidata_deploy_${safeId(vmId)}.iso`);
+      if (isoTool.endsWith('xorriso')) {
+        execFileSync(isoTool, ['-as', 'mkisofs', '-output', outIso, '-volid', 'cidata', '-joliet', '-rock', seedDir], { stdio: 'ignore' });
+      } else {
+        execFileSync(isoTool, ['-output', outIso, '-volid', 'cidata', '-joliet', '-rock', seedDir], { stdio: 'ignore' });
+      }
+      try { fs.rmSync(seedDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      return outIso;
+    }
+
+    function runHostShellStream(dep, cmd, args, source = 'SYSTEM') {
+      return new Promise((resolve, reject) => {
+        const termuxBin = '/data/data/com.termux/files/usr/bin';
+        const env = {
+          ...process.env,
+          PATH: fs.existsSync(termuxBin) && !(process.env.PATH || '').includes(termuxBin)
+            ? `${termuxBin}:${process.env.PATH || '/usr/bin:/bin'}`
+            : (process.env.PATH || '/usr/bin:/bin'),
+        };
+        const child = spawn(cmd, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
+        child.stdout.on('data', (d) => appendDeployLog(dep, d.toString(), source, 'INFO'));
+        child.stderr.on('data', (d) => appendDeployLog(dep, d.toString(), source, 'WARN'));
+        child.on('error', reject);
+        child.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`${cmd} exited with code ${code}`))));
+      });
+    }
+
+    async function ensureProotDebianRootfs(dep) {
+      if (detectDebianRootfsInstalled()) return true;
+      const isTermux = Boolean(process.env.TERMUX_VERSION) || fs.existsSync('/data/data/com.termux/files/usr');
+      if (!isTermux) return false;
+      dep.status = 'PROVISIONING';
+      saveState();
+      appendDeployLog(dep, 'Auto-creating Debian root environment inside Termux (proot-distro)...', 'SYSTEM', 'INFO');
+      const script = [
+        'set -e',
+        'pkg update -y || true',
+        'for p in git curl nodejs-lts python proot-distro openssh; do pkg install -y "$p" || echo "[WARN] pkg $p skipped"; done',
+        'pkg install -y cloudflared 2>/dev/null || true',
+        'if [ ! -d "$PREFIX/var/lib/proot-distro/installed-rootfs/debian" ]; then proot-distro install debian; fi',
+        'proot-distro login debian -- /bin/bash -lc "apt-get update -y && DEBIAN_FRONTEND=noninteractive apt-get install -y git curl ca-certificates nodejs npm python3 python3-pip"',
+        'echo "[OK] Debian root environment ready."',
+      ].join(' && ');
+      await runHostShellStream(dep, '/bin/sh', ['-c', script], 'SYSTEM');
+      return detectDebianRootfsInstalled();
+    }
+
+    function runVmSshScript(vm, script, dep, source = 'BUILD', secretToRedact = '') {
+      return new Promise((resolve, reject) => {
+        const sshBin = whichBinary('ssh');
+        if (!sshBin) return reject(new Error('ssh client not installed on Termux.'));
+        const { priv } = getDeploySshKeyPaths();
+        if (!fs.existsSync(priv)) return reject(new Error('Deploy VM SSH key missing.'));
+        const args = [
+          '-i', priv,
+          '-o', 'StrictHostKeyChecking=no',
+          '-o', 'UserKnownHostsFile=/dev/null',
+          '-o', 'ConnectTimeout=10',
+          '-o', 'LogLevel=ERROR',
+          '-p', String(vm.sshForwardPort),
+          'root@127.0.0.1',
+          script,
+        ];
+        const child = spawn(sshBin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+        const redact = (s) => (secretToRedact ? String(s).replaceAll(secretToRedact, '[REDACTED]') : String(s));
+        let buf = '';
+        child.stdout.on('data', (d) => {
+          const text = redact(d);
+          if (buf.length < 48000) buf += text;
+          if (dep) appendDeployLog(dep, text, source, 'INFO');
+        });
+        child.stderr.on('data', (d) => {
+          const text = redact(d);
+          if (buf.length < 48000) buf += text;
+          if (dep) appendDeployLog(dep, text, source, 'WARN');
+        });
+        child.on('error', reject);
+        child.on('close', (code) => {
+          if (code === 0) resolve(buf);
+          else reject(new Error(buf.slice(-400) || `VM SSH exited with code ${code}`));
+        });
+      });
+    }
+
+    function spawnVmSshForward(dep, vm, port) {
+      const sshBin = whichBinary('ssh');
+      const { priv } = getDeploySshKeyPaths();
+      if (!sshBin || !fs.existsSync(priv)) return null;
+      const args = [
+        '-i', priv,
+        '-o', 'StrictHostKeyChecking=no',
+        '-o', 'UserKnownHostsFile=/dev/null',
+        '-o', 'ExitOnForwardFailure=yes',
+        '-o', 'ServerAliveInterval=30',
+        '-N',
+        '-L', `0.0.0.0:${port}:127.0.0.1:${port}`,
+        '-p', String(vm.sshForwardPort),
+        'root@127.0.0.1',
+      ];
+      const fwd = spawn(sshBin, args, { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      fwd.stderr.on('data', (d) => appendDeployLog(dep, `[fwd:${port}] ${d.toString().trim()}`, 'TUNNEL', 'WARN'));
+      fwd.unref();
+      return fwd;
+    }
+
+    async function ensureDeployRootQemuVm(dep) {
+      syncVmLiveStates();
+      const isTermux = Boolean(process.env.TERMUX_VERSION) || fs.existsSync('/data/data/com.termux/files/usr');
+      const arch = os.arch() === 'arm64' ? 'aarch64' : 'x86_64';
+      const debianArch = arch === 'aarch64' ? 'arm64' : 'amd64';
+      dep.status = 'PROVISIONING';
+      saveState();
+
+      // Step 1: Ensure QEMU, qemu-img, xorriso, curl, openssh exist on Termux
+      const needBins = ['qemu-img', 'curl', 'ssh', 'ssh-keygen'];
+      const qemuBinName = arch === 'aarch64' ? 'qemu-system-aarch64' : 'qemu-system-x86_64';
+      if (isTermux && (needBins.some((b) => !whichBinary(b)) || !whichBinary(qemuBinName) || !findIsoTool())) {
+        appendDeployLog(dep, 'Installing QEMU + xorriso + openssh inside Termux...', 'SYSTEM', 'INFO');
+        const qemuPkg = arch === 'aarch64' ? 'qemu-system-aarch64-headless' : 'qemu-system-x86-64-headless';
+        const shellBin = whichBinary('bash') || whichBinary('sh') || '/bin/sh';
+        await runHostShellStream(
+          dep,
+          shellBin,
+          ['-c', `pkg update -y || true; pkg install -y qemu-utils qemu-common ${qemuPkg} xorriso curl openssh`],
+          'SYSTEM'
+        );
+      }
+      if (!findQemuBinary(arch) || !whichBinary('qemu-img') || !findIsoTool()) {
+        throw new Error(`Missing QEMU/qemu-img/xorriso for ${arch}. Cannot create real Docker root VM.`);
+      }
+
+      // Step 2: Generate dedicated SSH keypair (zero hardcoded password)
+      const { pubKey } = ensureDeploySshKeyPair(dep);
+
+      // Step 3: Reuse or create 'moonvm-deploy-root' VM
+      let vm = state.vms.find((v) => v.id === 'vm_deploy_root' || v.name === 'moonvm-deploy-root');
+      if (!vm) {
+        const basePath = path.join(DIRS.debian12, `base-debian12-${debianArch}-deploy.qcow2`);
+        if (!fs.existsSync(basePath)) {
+          const imgUrl = `https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-generic-${debianArch}.qcow2`;
+          appendDeployLog(dep, `Downloading official Debian 12 Cloud image (${debianArch})...`, 'SYSTEM', 'INFO');
+          fs.mkdirSync(DIRS.debian12, { recursive: true });
+          const partPath = basePath + '.part';
+          await runHostShellStream(dep, whichBinary('curl'), ['-fL', '--retry', '3', '-o', partPath, imgUrl], 'SYSTEM');
+          fs.renameSync(partPath, basePath);
+          appendDeployLog(dep, 'Debian 12 Cloud image downloaded.', 'SYSTEM', 'INFO');
+        }
+        const overlayPath = path.join(DIRS.debian12, 'moonvm-deploy-root.qcow2');
+        if (!fs.existsSync(overlayPath)) {
+          appendDeployLog(dep, 'Creating 20G QCOW2 overlay disk for Docker root VM...', 'SYSTEM', 'INFO');
+          await createOverlayDisk(basePath, overlayPath, 20);
+        }
+        const seedIsoPath = buildDeployRootSeedIso('vm_deploy_root', pubKey);
+        const availMb = Math.round(os.freemem() / 1048576);
+        const ramMb = Math.max(1024, Math.min(3072, Math.floor(availMb * 0.55) || 1536));
+        vm = {
+          id: 'vm_deploy_root',
+          name: 'moonvm-deploy-root',
+          osId: `debian-12-deploy-${debianArch}`,
+          osPreset: 'Debian 12 Root (Docker)',
+          architecture: arch,
+          cpuCores: Math.max(1, Math.min(4, os.cpus().length - 1 || 2)),
+          ramMb,
+          diskPath: overlayPath,
+          overlayBackingFile: basePath,
+          diskFormat: 'qcow2',
+          diskGb: 20,
+          isoPath: null,
+          seedIsoPath,
+          desktopPreset: false,
+          desktopStatus: null,
+          firmware: 'UEFI',
+          headless: true,
+          audioEnabled: false,
+          vncPort: allocatePort(5900, 'vncPort'),
+          qmpPort: allocatePort(4444, 'qmpPort'),
+          sshForwardPort: allocatePort(2222, 'sshForwardPort'),
+          status: 'STOPPED',
+          pid: null,
+          createdAt: nowIso(),
+          startedAt: null,
+          logFile: path.join(DIRS.logs, 'vm_deploy_root.log'),
+        };
+        state.vms.push(vm);
+        saveState();
+        broadcast({ type: 'vm', vm });
+      }
+
+      if (!vm.pid || !isPidAlive(vm.pid)) {
+        appendDeployLog(dep, `Booting real Debian 12 root VM (${vm.ramMb} MB RAM, SSH :${vm.sshForwardPort})...`, 'SYSTEM', 'INFO');
+        await startVm(vm);
+      }
+
+      // Step 4: Wait for SSH & Docker ready inside VM
+      appendDeployLog(dep, `Waiting for root SSH on 127.0.0.1:${vm.sshForwardPort}...`, 'SYSTEM', 'INFO');
+      let sshReady = false;
+      for (let i = 0; i < 48; i++) {
+        try {
+          await runVmSshScript(vm, 'id -u', null, 'SYSTEM');
+          sshReady = true;
+          break;
+        } catch {
+          await new Promise((r) => setTimeout(r, 5000));
+        }
+      }
+      if (!sshReady) {
+        throw new Error(`Timed out waiting for root SSH in Debian 12 VM (check ~/MoonVM/logs/vm_deploy_root.log).`);
+      }
+      appendDeployLog(dep, 'Connected to real root Debian 12 VM! Checking Docker daemon...', 'SYSTEM', 'INFO');
+      await runVmSshScript(
+        vm,
+        'if ! command -v docker >/dev/null 2>&1; then apt-get update -y && DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io git curl ca-certificates; fi; service docker start || systemctl start docker || true; docker --version',
+        dep,
+        'SYSTEM'
+      );
+      dep.vmId = vm.id;
+      dep.effectiveRuntime = 'QEMU_DEBIAN_ROOT';
+      saveState();
+      return vm;
+    }
+
     function buildShellInvocation(dep, script, useCwd) {
       const isRootUid = typeof process.getuid === 'function' ? process.getuid() === 0 : false;
       const sudoBin = whichBinary('sudo');
@@ -1796,6 +2073,63 @@ const server = http.createServer(async (req, res) => {
       const repoName = safeId(dep.name, 'site');
       const env = { ...process.env, PORT: String(port), HOST: '0.0.0.0' };
       const redact = (s) => (cfToken ? String(s).replaceAll(cfToken, '[REDACTED]') : String(s));
+      const finalType = dep.type;
+
+      // Real kernel-root Docker path inside Termux-spawned Debian 12 QEMU VM
+      if ((finalType === 'DOCKER' || finalType === 'DOCKER_COMPOSE') && !dockerBin) {
+        const vm = await ensureDeployRootQemuVm(dep);
+        const vmDir = `/root/deploys/${safeId(dep.id)}`;
+        const branchFlag = dep.branch && dep.branch !== 'default' ? `-b '${dep.branch.replace(/'/g, "'\\''")}'` : '';
+        appendDeployLog(dep, `Cloning ${dep.repoUrl} inside real Debian 12 root VM (${vmDir})...`, 'BUILD', 'INFO');
+        await runVmSshScript(
+          vm,
+          `mkdir -p /root/deploys && if [ ! -d '${vmDir}/.git' ]; then git clone --depth 1 ${branchFlag} '${dep.repoUrl.replace(/'/g, "'\\''")}' '${vmDir}'; else cd '${vmDir}' && git pull --ff-only || true; fi`,
+          dep,
+          'BUILD'
+        );
+        dep.vmProjectDir = vmDir;
+        if (runBlocks) {
+          const blocks = (dep.commandBlocks || []).filter((b) => b.enabled !== false && b.script && b.script.trim());
+          for (const blk of blocks) {
+            if (blk.kind === 'EXPOSE' && dep.tunnelMode === 'CUSTOM_UP') continue;
+            dep.status = blk.kind === 'BUILD' ? 'BUILDING' : 'INSTALLING';
+            saveState();
+            appendDeployLog(dep, `▶ [VM root] ${blk.title}\n${redact(blk.script)}`, 'BUILD', 'INFO');
+            await runVmSshScript(vm, `cd '${vmDir}' && ${blk.script}`, dep, 'BUILD', cfToken);
+          }
+        }
+        const tag = `moonvm-${safeId(repoName).toLowerCase()}`;
+        dep.status = 'BUILDING';
+        saveState();
+        if (finalType === 'DOCKER_COMPOSE') {
+          appendDeployLog(dep, `[VM root] $ docker compose up -d --build`, 'BUILD', 'INFO');
+          await runVmSshScript(vm, `cd '${vmDir}' && (docker compose up -d --build || docker-compose up -d --build)`, dep, 'BUILD');
+        } else {
+          appendDeployLog(dep, `[VM root] $ docker build -t ${tag} .`, 'BUILD', 'INFO');
+          await runVmSshScript(vm, `cd '${vmDir}' && docker build -t '${tag}' . && (docker rm -f '${tag}' 2>/dev/null || true) && docker run -d --name '${tag}' -p ${port}:${port} -e PORT=${port} '${tag}'`, dep, 'BUILD');
+        }
+        const fwdProc = spawnVmSshForward(dep, vm, port);
+        dep.pid = fwdProc?.pid || vm.pid;
+        dep.status = 'RUNNING';
+        dep.error = null;
+        dep.startedAt = nowIso();
+        const procEntry = { app: fwdProc, tunnel: null };
+        runningDeploys.set(dep.id, procEntry);
+        appendDeployLog(dep, `[OK] Docker container running inside real root Debian 12 VM → ${dep.localUrl} (LAN: ${dep.lanUrl})`, 'RUNTIME', 'INFO');
+        launchExposure(dep, procEntry, port, cfToken, null, cfBin);
+        saveState();
+        broadcast({ type: 'deploy', deploy: dep });
+        return;
+      }
+
+      // Fast Debian proot-distro auto-bootstrap for Node / Python / Static on Termux
+      if (dep.runtimeMode !== 'QEMU_DEBIAN_ROOT' && !detectDebianRootfsInstalled() && (finalType === 'NODE' || finalType === 'PYTHON')) {
+        const installed = await ensureProotDebianRootfs(dep);
+        if (installed) {
+          dep.effectiveRuntime = 'PROOT_DEBIAN_ROOT';
+          saveState();
+        }
+      }
 
       // Execute enabled command blocks verbatim (preserving multi-line scripts)
       if (runBlocks) {
@@ -1809,7 +2143,6 @@ const server = http.createServer(async (req, res) => {
         }
       }
 
-      const finalType = dep.type;
       let appProc = null;
       if (finalType === 'STATIC') {
         const staticCode = `const http=require('http'),fs=require('fs'),path=require('path');const root=process.argv[1],port=Number(process.argv[2]);const m={'.html':'text/html','.js':'application/javascript','.css':'text/css','.json':'application/json','.png':'image/png','.jpg':'image/jpeg','.svg':'image/svg+xml','.ico':'image/x-icon'};http.createServer((q,r)=>{let u=(q.url||'/').split('?')[0];if(u==='/')u='/index.html';let f=path.join(root,path.normalize(u).replace(/^(\\.\\.[\\/\\\\])+/,''));if(!fs.existsSync(f)||fs.statSync(f).isDirectory())f=path.join(root,'index.html');if(!fs.existsSync(f)){r.writeHead(404);return r.end('Not found');}r.writeHead(200,{'Content-Type':m[path.extname(f)]||'application/octet-stream'});fs.createReadStream(f).pipe(r);}).listen(port,'0.0.0.0',()=>console.log('Static server listening on :'+port));`;
@@ -1825,7 +2158,7 @@ const server = http.createServer(async (req, res) => {
           const inv = buildShellInvocation(dep, `PORT=${port} HOST=0.0.0.0 npm start`, repoDir);
           appProc = spawn(inv.cmd, inv.args, { env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
         } else {
-          if (!npmBin) throw new Error('npm is not installed (connect SSH & run Auto-Install Root Environment).');
+          if (!npmBin) throw new Error('npm is not installed (auto-provisioning failed; check Termux network).');
           if (runBlocks && !hasBlocks && fs.existsSync(path.join(repoDir, 'package.json'))) {
             appendDeployLog(dep, '$ npm install --no-audit --no-fund', 'BUILD', 'INFO');
             await spawnDeployScript(dep, 'npm install --no-audit --no-fund', repoDir, env, 'BUILD');
@@ -1844,7 +2177,7 @@ const server = http.createServer(async (req, res) => {
           appProc = spawn(inv.cmd, inv.args, { env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
         } else {
           const pyBin = whichBinary('python3') || whichBinary('python');
-          if (!pyBin) throw new Error('python3 is not installed (connect SSH & run Auto-Install Root Environment).');
+          if (!pyBin) throw new Error('python3 is not installed (auto-provisioning failed; check Termux network).');
           if (runBlocks && !hasPipBlock && fs.existsSync(path.join(repoDir, 'requirements.txt'))) {
             appendDeployLog(dep, '$ python3 -m pip install -r requirements.txt', 'BUILD', 'INFO');
             await spawnDeployScript(dep, `${pyBin} -m pip install -r requirements.txt`, repoDir, env, 'BUILD');
@@ -1852,9 +2185,6 @@ const server = http.createServer(async (req, res) => {
           appProc = spawn(pyBin, entry.startsWith('-m') ? ['-m', 'http.server', String(port)] : [entry], { cwd: repoDir, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
         }
       } else if (finalType === 'DOCKER' || finalType === 'DOCKER_COMPOSE') {
-        if (!dockerBin) {
-          throw new Error('Docker daemon is not available on Termux userspace. Switch runtime to QEMU Debian 12 VM (true Linux kernel root) to run docker build/compose.');
-        }
         if (finalType === 'DOCKER_COMPOSE') {
           appProc = spawn(dockerBin, ['compose', 'up', '--build'], { cwd: repoDir, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
         } else {
@@ -2276,8 +2606,37 @@ const server = http.createServer(async (req, res) => {
       const requestedCwd = body.cwd ? resolveDeploySubPath(dep, body.cwd).target : dep.dir;
       const runAsRoot = body.runAsRoot !== undefined ? Boolean(body.runAsRoot) : dep.runAsRoot;
       const execDep = { ...dep, runAsRoot };
-      const inv = buildShellInvocation(execDep, rawCmd, requestedCwd);
       const tabLabel = String(body.terminalName || 'Terminal 1').slice(0, 24);
+      // Route commands into the real Debian 12 QEMU root VM when active
+      if (dep.effectiveRuntime === 'QEMU_DEBIAN_ROOT' && dep.vmId) {
+        syncVmLiveStates();
+        const vm = state.vms.find((v) => v.id === dep.vmId);
+        if (vm && vm.pid && isPidAlive(vm.pid)) {
+          const vmDir = dep.vmProjectDir || `/root/deploys/${safeId(dep.id)}`;
+          const safeSub = body.cwd ? String(body.cwd).replace(/\.\./g, '').replace(/^\/+/, '').replace(/'/g, "'\\''") : '';
+          const targetDir = safeSub ? `${vmDir}/${safeSub}` : vmDir;
+          appendDeployLog(dep, `[${tabLabel} • VM root] # ${rawCmd}`, 'RUNTIME', 'INFO');
+          let exitCode = 0;
+          let output = '';
+          try {
+            output = (await runVmSshScript(vm, `cd '${targetDir}' 2>/dev/null || cd '${vmDir}'; ${rawCmd}`, dep, 'RUNTIME')).trimEnd();
+          } catch (err) {
+            exitCode = 1;
+            output = err.message || 'VM command failed';
+          }
+          appendDeployLog(dep, `[${tabLabel} • VM root] exit=${exitCode}`, 'RUNTIME', exitCode === 0 ? 'INFO' : 'WARN');
+          saveState();
+          return sendJson(res, 200, {
+            ok: exitCode === 0,
+            exitCode,
+            output,
+            command: rawCmd,
+            terminalName: tabLabel,
+            cwd: safeSub || '',
+          });
+        }
+      }
+      const inv = buildShellInvocation(execDep, rawCmd, requestedCwd);
       appendDeployLog(dep, `[${tabLabel}] ${runAsRoot ? '#' : '$'} ${rawCmd}`, 'RUNTIME', 'INFO');
       const out = await new Promise((resolve) => {
         let buf = '';
@@ -2305,6 +2664,20 @@ const server = http.createServer(async (req, res) => {
       const dep = (state.deploys || []).find((d) => d.id === body.id);
       if (!dep) return sendJson(res, 404, { error: 'Deployment not found' });
       stopDeployProcesses(dep.id);
+      if (dep.effectiveRuntime === 'QEMU_DEBIAN_ROOT' && dep.vmId) {
+        syncVmLiveStates();
+        const vm = state.vms.find((v) => v.id === dep.vmId);
+        if (vm && vm.pid && isPidAlive(vm.pid)) {
+          const tag = `moonvm-${safeId(dep.name, 'site').toLowerCase()}`;
+          const vmDir = dep.vmProjectDir || `/root/deploys/${safeId(dep.id)}`;
+          try {
+            const stopCmd = dep.type === 'DOCKER_COMPOSE'
+              ? `cd '${vmDir}' 2>/dev/null && (docker compose down || docker-compose down) || true`
+              : `docker rm -f '${tag}' 2>/dev/null || true`;
+            await runVmSshScript(vm, stopCmd, dep, 'SYSTEM');
+          } catch { /* best-effort container cleanup */ }
+        }
+      }
       dep.status = 'STOPPED';
       dep.tunnelStatus = dep.tunnelMode === 'LOCAL' ? 'OFF' : 'STOPPED';
       dep.pid = null;

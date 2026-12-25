@@ -2208,18 +2208,91 @@ class MoonVmViewModel(
             val provRes = autoSetupRunner.provisionDeployRootEnv(cfg, installDebianRootfs, installQemuTools)
             if (provRes.isSuccess) {
                 if (autoSetupRunner.deployScriptsAndServer(cfg).isSuccess) {
-                    val token = autoSetupRunner.startServerAndReadToken(cfg).getOrNull()
+                    val token = autoSetupRunner.restartServerAndReadToken(cfg).getOrNull()
                     if (!token.isNullOrBlank()) {
                         saveLocalApiConfig("http://127.0.0.1:7788", token)
                     }
                 }
+                runCatching { localApi.pingHealth() }
+                runCatching { localApi.fetchSystem() }
                 refreshDeploys()
-                notify("Termux root environment ready!")
+                notify("Termux root environment ready (server v$REQUIRED_SERVER_VERSION)!")
             } else {
                 notify("Provisioning failed: ${provRes.exceptionOrNull()?.message?.take(120)}")
             }
             _deployBusy.value = false
             onDone(provRes)
+        }
+    }
+
+    /**
+     * Checks whether the Termux automation server is running the required version (2.2.0+).
+     * If offline or stale and an SSH host is configured, automatically uploads the latest
+     * scripts/server, force-restarts it via --restart, syncs the Bearer token, and refreshes health.
+     */
+    private suspend fun ensureLatestServerOverSsh(): Boolean {
+        if (localServerStatus.value.authorized) {
+            runCatching { localApi.pingHealth() }
+            if (localServerStatus.value.serverVersion == REQUIRED_SERVER_VERSION) return true
+        }
+        val hosts = (hostsState.value as? UiState.Success)?.data ?: emptyList()
+        val host = hosts.firstOrNull { it.id == _selectedHostId.value } ?: hosts.firstOrNull()
+        val cfg = host?.let { buildSshConfigForHost(it) } ?: return localServerStatus.value.authorized
+        val wasOutdated = localServerStatus.value.authorized &&
+            localServerStatus.value.serverVersion != REQUIRED_SERVER_VERSION
+        if (wasOutdated) {
+            notify("Upgrading Termux server v${localServerStatus.value.serverVersion} → v$REQUIRED_SERVER_VERSION...")
+            addLog(
+                LogCategory.SETUP,
+                LogLevel.INFO,
+                "Auto-upgrading stale Termux server (v${localServerStatus.value.serverVersion} → v$REQUIRED_SERVER_VERSION) over SSH..."
+            )
+        } else {
+            notify("Connecting Termux SSH & launching automation server v$REQUIRED_SERVER_VERSION...")
+        }
+        val deployed = autoSetupRunner.deployScriptsAndServer(cfg)
+        if (deployed.isFailure) {
+            addLog(LogCategory.SETUP, LogLevel.ERROR, "Server upload failed: ${deployed.exceptionOrNull()?.message}")
+            return localServerStatus.value.authorized
+        }
+        val token = autoSetupRunner.restartServerAndReadToken(cfg).getOrNull()
+        if (!token.isNullOrBlank()) {
+            localApi.baseUrl = "http://127.0.0.1:7788"
+            localApi.apiToken = token
+            localPrefs.edit()
+                .putString("local_api_url", localApi.baseUrl)
+                .putString("local_api_token", token)
+                .apply()
+            runCatching { localApi.pingHealth() }
+            runCatching { localApi.fetchSystem() }
+            return true
+        }
+        return localServerStatus.value.authorized
+    }
+
+    fun upgradeTermuxServerOverSsh() {
+        viewModelScope.launch {
+            _deployBusy.value = true
+            val ok = ensureLatestServerOverSsh()
+            _deployBusy.value = false
+            if (ok && localServerStatus.value.serverVersion == REQUIRED_SERVER_VERSION) {
+                refreshDeploys()
+                notify("Termux server upgraded to v$REQUIRED_SERVER_VERSION!")
+            } else {
+                notify("Could not upgrade Termux server — verify SSH host is connected.")
+            }
+        }
+    }
+
+    fun launchTermuxBootstrapDirect() {
+        val res = TermuxBridge.dispatchTermuxCommand(appContext, TermuxBridge.ONE_LINE_BOOTSTRAP_CMD)
+        res.onSuccess { msg ->
+            addLog(LogCategory.SETUP, LogLevel.INFO, "Sent bootstrap command directly to Termux: $msg")
+            notify(msg)
+        }.onFailure { err ->
+            val msg = err.message ?: "Failed to launch Termux command"
+            addLog(LogCategory.SETUP, LogLevel.WARN, msg)
+            notify(msg)
         }
     }
 
@@ -2254,24 +2327,8 @@ class MoonVmViewModel(
         viewModelScope.launch {
             _deployBusy.value = true
             setVmDeployRoot(targetVmId, runAsRoot)
-            // If Local API is offline but Termux SSH is configured, auto-deploy & start server first!
-            if (!localServerStatus.value.authorized) {
-                val hosts = (hostsState.value as? UiState.Success)?.data ?: emptyList()
-                val host = hosts.firstOrNull { it.id == _selectedHostId.value } ?: hosts.firstOrNull()
-                val cfg = host?.let { buildSshConfigForHost(it) }
-                if (cfg != null) {
-                    notify("Connecting Termux SSH & launching automation server...")
-                    if (autoSetupRunner.deployScriptsAndServer(cfg).isSuccess) {
-                        val token = autoSetupRunner.startServerAndReadToken(cfg).getOrNull()
-                        if (!token.isNullOrBlank()) {
-                            localApi.baseUrl = "http://127.0.0.1:7788"
-                            localApi.apiToken = token
-                            localPrefs.edit().putString("local_api_url", localApi.baseUrl).putString("local_api_token", token).apply()
-                            runCatching { localApi.fetchSystem() }
-                        }
-                    }
-                }
-            }
+            // Auto-deploy or auto-upgrade stale Termux automation server over SSH before deploying
+            ensureLatestServerOverSsh()
             val res = localApi.startDeploy(
                 repoUrl = repoUrl,
                 branch = branch,
@@ -2303,6 +2360,9 @@ class MoonVmViewModel(
 
     fun restartDeploy(id: String, cloudflareToken: String = "") {
         viewModelScope.launch {
+            _deployBusy.value = true
+            ensureLatestServerOverSsh()
+            _deployBusy.value = false
             localApi.restartDeploy(id, cloudflareToken)
                 .onSuccess { dep ->
                     _deploys.value = _deploys.value.map { if (it.id == dep.id) dep else it }
@@ -2315,6 +2375,9 @@ class MoonVmViewModel(
 
     fun rebuildDeploy(id: String, cloudflareToken: String = "") {
         viewModelScope.launch {
+            _deployBusy.value = true
+            ensureLatestServerOverSsh()
+            _deployBusy.value = false
             localApi.rebuildDeploy(id, cloudflareToken)
                 .onSuccess { dep ->
                     _deploys.value = _deploys.value.map { if (it.id == dep.id) dep else it }
@@ -2409,5 +2472,9 @@ class MoonVmViewModel(
         sshManager.closeAll()
         rfbClient.disconnect()
         super.onCleared()
+    }
+
+    companion object {
+        const val REQUIRED_SERVER_VERSION = "2.2.0"
     }
 }
