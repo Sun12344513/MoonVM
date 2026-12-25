@@ -4,6 +4,16 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -76,6 +86,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -151,7 +164,8 @@ val MOONVM_DESTINATIONS = listOf(
 fun MoonVmWorkstation(
     viewModel: MoonVmViewModel,
     userEmail: String,
-    userName: String
+    userName: String,
+    onLocalSignOut: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -261,7 +275,27 @@ fun MoonVmWorkstation(
 
     val primaryDests = remember { MOONVM_DESTINATIONS.filter { it.primary } }
 
-    BoxWithConstraints(modifier = Modifier.fillMaxSize().background(ObsidianCanvas)) {
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(ObsidianCanvas)
+            .drawBehind {
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(Color(0xFF3B82F6).copy(alpha = 0.16f), Color.Transparent),
+                        center = Offset(size.width * 0.12f, size.height * 0.08f),
+                        radius = size.maxDimension * 0.65f
+                    )
+                )
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(LuminousCyan.copy(alpha = 0.11f), Color.Transparent),
+                        center = Offset(size.width * 0.90f, size.height * 0.88f),
+                        radius = size.maxDimension * 0.58f
+                    )
+                )
+            }
+    ) {
         val isExpanded = maxWidth >= 720.dp
 
         ModalNavigationDrawer(
@@ -307,14 +341,16 @@ fun MoonVmWorkstation(
             }
         ) {
             Scaffold(
-                containerColor = if (inFullscreenDesktop) Color.Black else ObsidianCanvas,
+                containerColor = if (inFullscreenDesktop) Color.Black else Color.Transparent,
                 snackbarHost = { SnackbarHost(snackbarHostState) },
                 contentWindowInsets = if (inFullscreenDesktop) WindowInsets(0, 0, 0, 0) else WindowInsets.statusBars,
                 topBar = {
                     if (!inFullscreenDesktop) {
                         Surface(
-                            color = SlateSurface.copy(alpha = 0.96f),
-                            border = BorderStroke(0.dp, Color.Transparent),
+                            color = SlateSurface.copy(alpha = 0.86f),
+                            shadowElevation = 12.dp,
+                            tonalElevation = 4.dp,
+                            border = BorderStroke(0.5.dp, Color.White.copy(alpha = 0.09f)),
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Column(modifier = Modifier.windowInsetsPadding(WindowInsets.statusBars)) {
@@ -367,42 +403,55 @@ fun MoonVmWorkstation(
                                         }
                                     }
                                 }
-                                if (showSearchBar) {
+                                AnimatedVisibility(
+                                    visible = showSearchBar,
+                                    enter = expandVertically(spring()) + fadeIn(),
+                                    exit = shrinkVertically(spring()) + fadeOut()
+                                ) {
                                     OutlinedTextField(
                                         value = globalSearch,
                                         onValueChange = { viewModel.setGlobalSearch(it) },
                                         placeholder = { Text("Search VMs, hosts, ISOs...") },
                                         singleLine = true,
+                                        shape = RoundedCornerShape(16.dp),
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .padding(horizontal = 12.dp, vertical = 6.dp)
                                     )
                                 }
-                                HorizontalDivider(color = GlassBorder)
+                                HorizontalDivider(color = Color.White.copy(alpha = 0.07f))
                             }
                         }
                     }
                 },
                 bottomBar = {
                     if (!isExpanded && !inFullscreenDesktop) {
-                        NavigationBar(
-                            containerColor = SlateSurface,
-                            windowInsets = WindowInsets.navigationBars
+                        Surface(
+                            color = SlateSurface.copy(alpha = 0.90f),
+                            shadowElevation = 18.dp,
+                            tonalElevation = 8.dp,
+                            border = BorderStroke(0.5.dp, Color.White.copy(alpha = 0.10f)),
+                            modifier = Modifier.fillMaxWidth()
                         ) {
-                            primaryDests.forEach { dest ->
-                                val shortLabel = when (dest.route) {
-                                    "dashboard" -> "Home"
-                                    "vms" -> "VMs"
-                                    "desktop" -> "VNC"
-                                    "ssh" -> "SSH"
-                                    else -> "Files"
+                            NavigationBar(
+                                containerColor = Color.Transparent,
+                                windowInsets = WindowInsets.navigationBars
+                            ) {
+                                primaryDests.forEach { dest ->
+                                    val shortLabel = when (dest.route) {
+                                        "dashboard" -> "Home"
+                                        "vms" -> "VMs"
+                                        "desktop" -> "VNC"
+                                        "ssh" -> "SSH"
+                                        else -> "Files"
+                                    }
+                                    NavigationBarItem(
+                                        selected = currentRoute == dest.route,
+                                        onClick = { currentRoute = dest.route },
+                                        icon = { Icon(dest.icon, contentDescription = dest.label) },
+                                        label = { Text(shortLabel, style = MaterialTheme.typography.labelSmall) }
+                                    )
                                 }
-                                NavigationBarItem(
-                                    selected = currentRoute == dest.route,
-                                    onClick = { currentRoute = dest.route },
-                                    icon = { Icon(dest.icon, contentDescription = dest.label) },
-                                    label = { Text(shortLabel, style = MaterialTheme.typography.labelSmall) }
-                                )
                             }
                         }
                     }
@@ -430,8 +479,18 @@ fun MoonVmWorkstation(
                         }
                     }
 
-                    Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
-                        when (currentRoute) {
+                    AnimatedContent(
+                        targetState = currentRoute,
+                        transitionSpec = {
+                            (fadeIn(spring(dampingRatio = 0.85f)) +
+                                slideInVertically(spring(dampingRatio = 0.85f)) { it / 28 } +
+                                scaleIn(spring(dampingRatio = 0.85f), initialScale = 0.98f)) togetherWith
+                                fadeOut(spring())
+                        },
+                        modifier = Modifier.weight(1f).fillMaxHeight(),
+                        label = "tab_route_animation"
+                    ) { route ->
+                        when (route) {
                             "dashboard" -> DashboardScreen(viewModel) { currentRoute = it }
                             "auto_setup" -> AutoSetupScreen(viewModel) { currentRoute = it }
                             "os_library" -> OsLibraryScreen(viewModel) { currentRoute = it }
@@ -489,9 +548,11 @@ fun MoonVmWorkstation(
                                 userEmail = userEmail,
                                 userName = userName,
                                 onSignOut = {
+                                    onLocalSignOut()
                                     signOut(credentialManager, scope)
                                 },
                                 onDeleteFirebaseAccount = {
+                                    onLocalSignOut()
                                     val u = Firebase.auth.currentUser
                                     if (u != null) {
                                         u.delete().addOnCompleteListener { task ->

@@ -10,14 +10,15 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.widget.RemoteViews
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.example.MainActivity
 import com.example.R
 
 /**
- * Optional foreground keep-alive service controlled by Settings -> Background Running (ON/OFF).
- * Helps keep active VNC/SSH/audio sessions alive when switching apps or locking the screen.
+ * Foreground keep-alive service with a custom dark Apple-glass styled notification
+ * (both collapsed and expanded views) instead of a plain white default system notification.
  */
 class MoonVmKeepAliveService : Service() {
 
@@ -85,14 +86,32 @@ class MoonVmKeepAliveService : Service() {
             stopIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+
+        val collapsed = RemoteViews(packageName, R.layout.notification_moonvm_collapsed).apply {
+            setTextViewText(R.id.notif_title, "MoonVM Active")
+            setTextViewText(R.id.notif_text, text)
+            setOnClickPendingIntent(R.id.notif_stop_btn, stopPi)
+        }
+        val expanded = RemoteViews(packageName, R.layout.notification_moonvm_expanded).apply {
+            setTextViewText(R.id.notif_title_exp, "MoonVM Background")
+            setTextViewText(R.id.notif_text_exp, text)
+            setOnClickPendingIntent(R.id.notif_open_btn_exp, openPi)
+            setOnClickPendingIntent(R.id.notif_stop_btn_exp, stopPi)
+        }
+
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("MoonVM Running in Background")
+            .setContentTitle("MoonVM Active")
             .setContentText(text)
+            .setColor(0xFF0E1520.toInt())
+            .setColorized(true)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setContentIntent(openPi)
-            .addAction(0, "Stop", stopPi)
+            .setCustomContentView(collapsed)
+            .setCustomBigContentView(expanded)
+            .setStyle(NotificationCompat.DecoratedCustomViewStyle())
             .build()
     }
 

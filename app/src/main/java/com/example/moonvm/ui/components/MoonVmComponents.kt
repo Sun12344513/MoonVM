@@ -62,14 +62,24 @@ fun GlassCard(
     onClick: (() -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit
 ) {
-    val shape = RoundedCornerShape(16.dp)
+    val shape = RoundedCornerShape(22.dp)
+    val borderBrush = Brush.verticalGradient(
+        listOf(
+            Color.White.copy(alpha = 0.16f).let { spec ->
+                if (borderColor == GlassBorder) spec else borderColor.copy(alpha = 0.65f)
+            },
+            if (borderColor == GlassBorder) Color.White.copy(alpha = 0.04f) else borderColor.copy(alpha = 0.22f)
+        )
+    )
     if (onClick != null) {
         Surface(
             onClick = onClick,
             modifier = modifier,
             shape = shape,
-            color = containerColor.copy(alpha = 0.92f),
-            border = BorderStroke(1.dp, borderColor)
+            color = containerColor.copy(alpha = 0.88f),
+            shadowElevation = 14.dp,
+            tonalElevation = 6.dp,
+            border = BorderStroke(1.dp, borderBrush)
         ) {
             Column(modifier = Modifier.padding(16.dp), content = content)
         }
@@ -77,8 +87,10 @@ fun GlassCard(
         Surface(
             modifier = modifier,
             shape = shape,
-            color = containerColor.copy(alpha = 0.92f),
-            border = BorderStroke(1.dp, borderColor)
+            color = containerColor.copy(alpha = 0.88f),
+            shadowElevation = 14.dp,
+            tonalElevation = 6.dp,
+            border = BorderStroke(1.dp, borderBrush)
         ) {
             Column(modifier = Modifier.padding(16.dp), content = content)
         }
