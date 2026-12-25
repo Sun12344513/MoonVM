@@ -470,4 +470,48 @@ class TermuxAutoSetupRunner(
         setRunning(false, error = res.exceptionOrNull()?.message)
         return res
     }
+
+    /**
+     * Automatically provisions a real root Linux environment inside Termux over SSH:
+     * - Installs git, curl, nodejs-lts, python, proot-distro (plus QEMU tools if requested)
+     * - Installs Debian rootfs via proot-distro for fast userspace root (Node/Python/Static)
+     * - Attempts to install cloudflared inside Termux / Debian for TryCloudflare & Token tunnels
+     */
+    suspend fun provisionDeployRootEnv(
+        cfg: SshConnectionConfig,
+        installDebianRootfs: Boolean = true,
+        installQemuTools: Boolean = false
+    ): Result<Unit> {
+        setRunning(true, "Provisioning real Linux root environment...")
+        log("$ Auto-provisioning Termux deploy root environment")
+        val cmd = buildString {
+            append("set -e; ")
+            append("if command -v pkg >/dev/null 2>&1; then ")
+            append("pkg update -y || true; ")
+            append("for p in git curl nodejs-lts python proot-distro openssh; do ")
+            append("pkg install -y \"\$p\" || echo \"[WARN] Failed installing \$p\"; done; ")
+            if (installQemuTools) {
+                append("for p in qemu-utils qemu-common qemu-system-aarch64-headless qemu-system-x86-64-headless xorriso; do ")
+                append("pkg install -y \"\$p\" || echo \"[WARN] Optional QEMU pkg \$p skipped\"; done; ")
+            }
+            append("pkg install -y cloudflared 2>/dev/null || echo \"[INFO] cloudflared pkg unavailable in Termux repo\"; ")
+            append("fi; ")
+            if (installDebianRootfs) {
+                append("if command -v proot-distro >/dev/null 2>&1; then ")
+                append("if [ ! -d \"\$PREFIX/var/lib/proot-distro/installed-rootfs/debian\" ]; then ")
+                append("echo \"[INFO] Installing Debian rootfs via proot-distro...\"; ")
+                append("proot-distro install debian || echo \"[WARN] proot-distro install debian returned non-zero\"; ")
+                append("else echo \"[OK] Debian rootfs already installed.\"; fi; ")
+                append("if [ -d \"\$PREFIX/var/lib/proot-distro/installed-rootfs/debian\" ]; then ")
+                append("echo \"[INFO] Configuring root tools inside Debian (git, curl, nodejs, npm, python3, pip)...\"; ")
+                append("proot-distro login debian -- /bin/bash -lc \"apt-get update -y && DEBIAN_FRONTEND=noninteractive apt-get install -y git curl ca-certificates nodejs npm python3 python3-pip\" || echo \"[WARN] Debian apt setup returned non-zero\"; ")
+                append("fi; fi; ")
+            }
+            append("echo \"[OK] Deploy root environment check complete.\"")
+        }
+        val res = sshManager.execCommandStreaming(cfg, cmd) { log(it) }
+        res.onFailure { log("[FAILED] ${it.message}") }
+        setRunning(false, error = res.exceptionOrNull()?.message)
+        return res.map { }
+    }
 }

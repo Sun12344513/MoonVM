@@ -1591,11 +1591,38 @@ const server = http.createServer(async (req, res) => {
       return 'STATIC';
     }
 
-    function appendDeployLog(dep, line) {
-      const text = String(line || '').replace(/\r/g, '').trim();
-      if (!text) return;
-      const entry = `${nowIso().slice(11, 19)} ${text.slice(0, 300)}`;
-      dep.logs = [...(dep.logs || []).slice(-79), entry];
+    function detectDebianRootfsInstalled() {
+      const candidates = [
+        '/data/data/com.termux/files/usr/var/lib/proot-distro/installed-rootfs/debian',
+        path.join(process.env.PREFIX || '', 'var/lib/proot-distro/installed-rootfs/debian'),
+      ];
+      return candidates.some((c) => c && c !== 'var/lib/proot-distro/installed-rootfs/debian' && fs.existsSync(c));
+    }
+
+    function resolveDeploySubPath(dep, relPath) {
+      const base = path.resolve(dep.dir);
+      const cleaned = String(relPath || '').replace(/^\/+/, '');
+      const target = path.resolve(base, cleaned);
+      if (target !== base && !target.startsWith(base + path.sep)) {
+        throw new Error('Path escapes deployment workspace.');
+      }
+      return { base, target, relative: path.relative(base, target).replace(/\\/g, '/') };
+    }
+
+    function appendDeployLog(dep, line, source = 'SYSTEM', level = 'INFO') {
+      const rawLines = String(line || '').replace(/\r/g, '').split('\n');
+      for (const part of rawLines) {
+        const text = part.trimEnd();
+        if (!text) continue;
+        const ts = nowIso().slice(11, 19);
+        const clipped = text.slice(0, 400);
+        const entry = `${ts} [${source}] ${clipped}`;
+        dep.logs = [...(dep.logs || []).slice(-199), entry];
+        dep.logEntries = [
+          ...(dep.logEntries || []).slice(-199),
+          { ts, source, level, message: clipped },
+        ];
+      }
       broadcast({ type: 'deploy', deploy: dep });
     }
 
@@ -1606,7 +1633,7 @@ const server = http.createServer(async (req, res) => {
         try { process.kill(-procs.app.pid, 'SIGTERM'); } catch { try { process.kill(procs.app.pid, 'SIGTERM'); } catch { /* ignore */ } }
       }
       if (procs.tunnel && procs.tunnel.pid && isPidAlive(procs.tunnel.pid)) {
-        try { process.kill(procs.tunnel.pid, 'SIGTERM'); } catch { /* ignore */ }
+        try { process.kill(-procs.tunnel.pid, 'SIGTERM'); } catch { try { process.kill(procs.tunnel.pid, 'SIGTERM'); } catch { /* ignore */ } }
       }
       runningDeploys.delete(depId);
     }
@@ -1631,6 +1658,233 @@ const server = http.createServer(async (req, res) => {
       if (dirty) saveState();
     }
 
+    function parseCommandBlocksInput(body) {
+      if (Array.isArray(body.commandBlocks) && body.commandBlocks.length > 0) {
+        return body.commandBlocks.map((b, idx) => ({
+          id: String(b.id || `blk_${idx + 1}`).slice(0, 48),
+          title: String(b.title || `Command ${idx + 1}`).trim().slice(0, 60) || `Command ${idx + 1}`,
+          script: String(b.script || '').replace(/\r\n/g, '\n').trim(),
+          enabled: b.enabled !== false,
+          kind: String(b.kind || 'CUSTOM').toUpperCase(),
+        })).filter((b) => b.script.length > 0 && b.script.length <= 4000);
+      }
+      if (Array.isArray(body.commands)) {
+        return body.commands
+          .map((c) => String(c || '').replace(/\r\n/g, '\n').trim())
+          .filter((c) => c.length > 0 && c.length <= 4000)
+          .map((script, idx) => ({
+            id: `blk_${idx + 1}`,
+            title: `Command ${idx + 1}`,
+            script,
+            enabled: true,
+            kind: 'CUSTOM',
+          }));
+      }
+      return [];
+    }
+
+    function buildShellInvocation(dep, script, useCwd) {
+      const isRootUid = typeof process.getuid === 'function' ? process.getuid() === 0 : false;
+      const sudoBin = whichBinary('sudo');
+      const pdBin = whichBinary('proot-distro');
+      const useProot = dep.effectiveRuntime === 'PROOT_DEBIAN_ROOT' && Boolean(pdBin) && detectDebianRootfsInstalled();
+      if (useProot) {
+        const safeCwd = String(useCwd || dep.dir).replace(/'/g, "'\\''");
+        const wrapped = `cd '${safeCwd}' && ${script}`;
+        return { cmd: pdBin, args: ['login', 'debian', '--', '/bin/bash', '-lc', wrapped], env: process.env, proot: true };
+      }
+      const needsSudo = Boolean(dep.runAsRoot) && !isRootUid && Boolean(sudoBin);
+      if (needsSudo) {
+        return { cmd: sudoBin, args: ['-n', '/bin/sh', '-c', script], env: process.env, proot: false };
+      }
+      return { cmd: '/bin/sh', args: ['-c', script], env: process.env, proot: false };
+    }
+
+    function spawnDeployScript(dep, script, cwd, env, source, secretToRedact = '') {
+      return new Promise((resolve, reject) => {
+        const inv = buildShellInvocation(dep, script, cwd);
+        const child = spawn(inv.cmd, inv.args, { cwd: inv.proot ? undefined : cwd, env: { ...inv.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+        const redact = (s) => (secretToRedact ? String(s).replaceAll(secretToRedact, '[REDACTED]') : String(s));
+        child.stdout.on('data', (d) => appendDeployLog(dep, redact(d), source, 'INFO'));
+        child.stderr.on('data', (d) => appendDeployLog(dep, redact(d), source, 'WARN'));
+        child.on('error', reject);
+        child.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`${source} exited with code ${code}`))));
+      });
+    }
+
+    function launchExposure(dep, procEntry, port, cfToken, dockerBin, cfBin) {
+      const mode = dep.tunnelMode;
+      const redact = (s) => (cfToken ? String(s).replaceAll(cfToken, '[REDACTED]') : String(s));
+      if (mode === 'TRY_CLOUDFLARE') {
+        if (!cfBin) {
+          dep.tunnelStatus = 'ERROR';
+          appendDeployLog(dep, 'cloudflared not found on host. Connect SSH & run Root Environment Setup to install cloudflared.', 'TUNNEL', 'ERROR');
+          return;
+        }
+        const tProc = spawn(cfBin, ['tunnel', '--no-autoupdate', '--url', `http://127.0.0.1:${port}`], { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+        procEntry.tunnel = tProc;
+        dep.tunnelPid = tProc.pid;
+        dep.tunnelStatus = 'STARTING';
+        const scanUrl = (d) => {
+          const s = d.toString();
+          const m = s.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/i);
+          if (m && dep.publicUrl !== m[0]) {
+            dep.publicUrl = m[0];
+            dep.tunnelStatus = 'RUNNING';
+            saveState();
+          }
+          appendDeployLog(dep, s, 'TUNNEL', 'INFO');
+        };
+        tProc.stdout?.on('data', scanUrl);
+        tProc.stderr?.on('data', scanUrl);
+        tProc.unref();
+        appendDeployLog(dep, `Starting TryCloudflare quick tunnel for 127.0.0.1:${port}...`, 'TUNNEL', 'INFO');
+      } else if (mode === 'CLOUDFLARE_TOKEN') {
+        if (!cfToken) {
+          dep.tunnelStatus = 'ERROR';
+          appendDeployLog(dep, 'Cloudflare token missing for this session. Re-enter token to start tunnel.', 'TUNNEL', 'ERROR');
+          return;
+        }
+        let tProc = null;
+        if (dockerBin) {
+          appendDeployLog(dep, 'Launching Docker: cloudflare/cloudflared:latest tunnel --no-autoupdate run --token [REDACTED]', 'TUNNEL', 'INFO');
+          tProc = spawn(dockerBin, ['run', '--rm', '--network', 'host', 'cloudflare/cloudflared:latest', 'tunnel', '--no-autoupdate', 'run', '--token', cfToken], { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+        } else if (cfBin) {
+          appendDeployLog(dep, 'Launching cloudflared tunnel --no-autoupdate run --token [REDACTED]', 'TUNNEL', 'INFO');
+          tProc = spawn(cfBin, ['tunnel', '--no-autoupdate', 'run', '--token', cfToken], { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+        } else {
+          dep.tunnelStatus = 'ERROR';
+          appendDeployLog(dep, 'Neither docker nor cloudflared is installed for Cloudflare Tunnel.', 'TUNNEL', 'ERROR');
+        }
+        if (tProc) {
+          procEntry.tunnel = tProc;
+          dep.tunnelPid = tProc.pid;
+          dep.tunnelStatus = 'RUNNING';
+          tProc.stdout?.on('data', (d) => appendDeployLog(dep, redact(d), 'TUNNEL', 'INFO'));
+          tProc.stderr?.on('data', (d) => appendDeployLog(dep, redact(d), 'TUNNEL', 'INFO'));
+          tProc.unref();
+        }
+      } else if (mode === 'CUSTOM_UP' && dep.customUpScript && dep.customUpScript.trim()) {
+        appendDeployLog(dep, `Starting custom up command block:\n${redact(dep.customUpScript)}`, 'TUNNEL', 'INFO');
+        const inv = buildShellInvocation(dep, dep.customUpScript.replace(/\$PORT/g, String(port)), dep.dir);
+        const tProc = spawn(inv.cmd, inv.args, { cwd: inv.proot ? undefined : dep.dir, env: { ...inv.env, PORT: String(port) }, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+        procEntry.tunnel = tProc;
+        dep.tunnelPid = tProc.pid;
+        dep.tunnelStatus = 'RUNNING';
+        const scanUrl = (d) => {
+          const s = redact(d);
+          const m = s.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/i);
+          if (m && dep.publicUrl !== m[0]) {
+            dep.publicUrl = m[0];
+            saveState();
+          }
+          appendDeployLog(dep, s, 'TUNNEL', 'INFO');
+        };
+        tProc.stdout?.on('data', scanUrl);
+        tProc.stderr?.on('data', scanUrl);
+        tProc.unref();
+      } else {
+        dep.tunnelStatus = 'OFF';
+      }
+    }
+
+    async function launchDeployRuntime(dep, cfToken = '', runBlocks = true) {
+      const dockerBin = whichBinary('docker');
+      const cfBin = whichBinary('cloudflared');
+      const port = Number(dep.port) || 8080;
+      const repoDir = dep.dir;
+      const repoName = safeId(dep.name, 'site');
+      const env = { ...process.env, PORT: String(port), HOST: '0.0.0.0' };
+      const redact = (s) => (cfToken ? String(s).replaceAll(cfToken, '[REDACTED]') : String(s));
+
+      // Execute enabled command blocks verbatim (preserving multi-line scripts)
+      if (runBlocks) {
+        const blocks = (dep.commandBlocks || []).filter((b) => b.enabled !== false && b.script && b.script.trim());
+        for (const blk of blocks) {
+          if (blk.kind === 'EXPOSE' && dep.tunnelMode === 'CUSTOM_UP') continue; // run as background tunnel
+          dep.status = blk.kind === 'BUILD' ? 'BUILDING' : 'INSTALLING';
+          saveState();
+          appendDeployLog(dep, `▶ ${blk.title}\n${redact(blk.script)}`, 'BUILD', 'INFO');
+          await spawnDeployScript(dep, blk.script, repoDir, env, 'BUILD', cfToken);
+        }
+      }
+
+      const finalType = dep.type;
+      let appProc = null;
+      if (finalType === 'STATIC') {
+        const staticCode = `const http=require('http'),fs=require('fs'),path=require('path');const root=process.argv[1],port=Number(process.argv[2]);const m={'.html':'text/html','.js':'application/javascript','.css':'text/css','.json':'application/json','.png':'image/png','.jpg':'image/jpeg','.svg':'image/svg+xml','.ico':'image/x-icon'};http.createServer((q,r)=>{let u=(q.url||'/').split('?')[0];if(u==='/')u='/index.html';let f=path.join(root,path.normalize(u).replace(/^(\\.\\.[\\/\\\\])+/,''));if(!fs.existsSync(f)||fs.statSync(f).isDirectory())f=path.join(root,'index.html');if(!fs.existsSync(f)){r.writeHead(404);return r.end('Not found');}r.writeHead(200,{'Content-Type':m[path.extname(f)]||'application/octet-stream'});fs.createReadStream(f).pipe(r);}).listen(port,'0.0.0.0',()=>console.log('Static server listening on :'+port));`;
+        appProc = spawn(process.execPath, ['-e', staticCode, repoDir, String(port)], { cwd: repoDir, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      } else if (finalType === 'NODE') {
+        const npmBin = whichBinary('npm');
+        const hasBlocks = (dep.commandBlocks || []).some((b) => b.enabled !== false && /npm\s+(ci|install)/i.test(b.script));
+        if (dep.effectiveRuntime === 'PROOT_DEBIAN_ROOT' && detectDebianRootfsInstalled()) {
+          if (runBlocks && !hasBlocks && fs.existsSync(path.join(repoDir, 'package.json'))) {
+            appendDeployLog(dep, 'Installing Node.js packages inside Debian root...', 'BUILD', 'INFO');
+            await spawnDeployScript(dep, 'npm install --no-audit --no-fund', repoDir, env, 'BUILD');
+          }
+          const inv = buildShellInvocation(dep, `PORT=${port} HOST=0.0.0.0 npm start`, repoDir);
+          appProc = spawn(inv.cmd, inv.args, { env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+        } else {
+          if (!npmBin) throw new Error('npm is not installed (connect SSH & run Auto-Install Root Environment).');
+          if (runBlocks && !hasBlocks && fs.existsSync(path.join(repoDir, 'package.json'))) {
+            appendDeployLog(dep, '$ npm install --no-audit --no-fund', 'BUILD', 'INFO');
+            await spawnDeployScript(dep, 'npm install --no-audit --no-fund', repoDir, env, 'BUILD');
+          }
+          appProc = spawn(npmBin, ['start'], { cwd: repoDir, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+        }
+      } else if (finalType === 'PYTHON') {
+        const hasPipBlock = (dep.commandBlocks || []).some((b) => b.enabled !== false && /pip3?\s+install/i.test(b.script));
+        const entry = fs.existsSync(path.join(repoDir, 'app.py')) ? 'app.py' : fs.existsSync(path.join(repoDir, 'main.py')) ? 'main.py' : `-m http.server ${port}`;
+        if (dep.effectiveRuntime === 'PROOT_DEBIAN_ROOT' && detectDebianRootfsInstalled()) {
+          if (runBlocks && !hasPipBlock && fs.existsSync(path.join(repoDir, 'requirements.txt'))) {
+            appendDeployLog(dep, 'Installing Python requirements inside Debian root...', 'BUILD', 'INFO');
+            await spawnDeployScript(dep, 'pip3 install --break-system-packages -r requirements.txt || pip3 install -r requirements.txt', repoDir, env, 'BUILD');
+          }
+          const inv = buildShellInvocation(dep, `PORT=${port} HOST=0.0.0.0 python3 ${entry}`, repoDir);
+          appProc = spawn(inv.cmd, inv.args, { env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+        } else {
+          const pyBin = whichBinary('python3') || whichBinary('python');
+          if (!pyBin) throw new Error('python3 is not installed (connect SSH & run Auto-Install Root Environment).');
+          if (runBlocks && !hasPipBlock && fs.existsSync(path.join(repoDir, 'requirements.txt'))) {
+            appendDeployLog(dep, '$ python3 -m pip install -r requirements.txt', 'BUILD', 'INFO');
+            await spawnDeployScript(dep, `${pyBin} -m pip install -r requirements.txt`, repoDir, env, 'BUILD');
+          }
+          appProc = spawn(pyBin, entry.startsWith('-m') ? ['-m', 'http.server', String(port)] : [entry], { cwd: repoDir, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+        }
+      } else if (finalType === 'DOCKER' || finalType === 'DOCKER_COMPOSE') {
+        if (!dockerBin) {
+          throw new Error('Docker daemon is not available on Termux userspace. Switch runtime to QEMU Debian 12 VM (true Linux kernel root) to run docker build/compose.');
+        }
+        if (finalType === 'DOCKER_COMPOSE') {
+          appProc = spawn(dockerBin, ['compose', 'up', '--build'], { cwd: repoDir, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+        } else {
+          const tag = `moonvm-${safeId(repoName).toLowerCase()}`;
+          dep.status = 'BUILDING';
+          saveState();
+          appendDeployLog(dep, `$ docker build -t ${tag} .`, 'BUILD', 'INFO');
+          await spawnDeployScript(dep, `docker build -t ${tag} .`, repoDir, env, 'BUILD');
+          appProc = spawn(dockerBin, ['run', '--rm', '-p', `${port}:${port}`, '-e', `PORT=${port}`, tag], { cwd: repoDir, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+        }
+      } else {
+        throw new Error(`Unsupported deploy type: ${finalType}`);
+      }
+
+      appProc.stdout?.on('data', (d) => appendDeployLog(dep, redact(d), 'RUNTIME', 'INFO'));
+      appProc.stderr?.on('data', (d) => appendDeployLog(dep, redact(d), 'RUNTIME', 'WARN'));
+      appProc.unref();
+      dep.pid = appProc.pid;
+      dep.status = 'RUNNING';
+      dep.error = null;
+      dep.startedAt = nowIso();
+      const procEntry = { app: appProc, tunnel: null };
+      runningDeploys.set(dep.id, procEntry);
+      appendDeployLog(dep, `[OK] Running on ${dep.localUrl} (LAN: ${dep.lanUrl}) [${dep.effectiveRuntime}]`, 'RUNTIME', 'INFO');
+
+      launchExposure(dep, procEntry, port, cfToken, dockerBin, cfBin);
+      saveState();
+      broadcast({ type: 'deploy', deploy: dep });
+    }
+
     if (req.method === 'GET' && p === '/api/deploys') {
       syncDeployStates();
       const isRoot = typeof process.getuid === 'function' ? process.getuid() === 0 : false;
@@ -1646,6 +1900,10 @@ const server = http.createServer(async (req, res) => {
           hasPython: Boolean(whichBinary('python3') || whichBinary('python')),
           hasDocker: Boolean(whichBinary('docker')),
           hasCloudflared: Boolean(whichBinary('cloudflared')),
+          hasProotDistro: Boolean(whichBinary('proot-distro')),
+          hasDebianRootfs: detectDebianRootfsInstalled(),
+          hasQemu: Boolean(whichBinary('qemu-system-aarch64') || whichBinary('qemu-system-x86_64')),
+          hasQemuImg: Boolean(whichBinary('qemu-img')),
         },
       });
     }
@@ -1663,26 +1921,30 @@ const server = http.createServer(async (req, res) => {
       }
       const port = Math.max(1024, Math.min(65535, Number(body.port) || 8080));
       const requestedType = String(body.type || 'AUTO').toUpperCase();
-      const tunnelMode = String(body.tunnelMode || 'LOCAL').toUpperCase(); // LOCAL | TRY_CLOUDFLARE | CLOUDFLARE_TOKEN
+      const runtimeMode = String(body.runtimeMode || 'AUTO_DETECT').toUpperCase(); // AUTO_DETECT | PROOT_DEBIAN_ROOT | QEMU_DEBIAN_ROOT
+      const tunnelMode = String(body.tunnelMode || 'LOCAL').toUpperCase(); // LOCAL | TRY_CLOUDFLARE | CLOUDFLARE_TOKEN | CUSTOM_UP
       const cfToken = String(body.cloudflareToken || '').trim();
-      const runAsRoot = Boolean(body.runAsRoot);
-      const customSteps = Array.isArray(body.commands)
-        ? body.commands.map((c) => String(c || '').trim()).filter((c) => c.length > 0 && c.length <= 500)
-        : [];
+      const customUpScript = String(body.customUpScript || '').replace(/\r\n/g, '\n').trim().slice(0, 4000);
+      const runAsRoot = body.runAsRoot !== false;
+      const commandBlocks = parseCommandBlocksInput(body);
 
       const gitBin = whichBinary('git');
       if (!gitBin) return sendJson(res, 400, { error: 'git is not installed on this host (Termux: pkg install git).' });
       if (tunnelMode === 'CLOUDFLARE_TOKEN' && !cfToken) {
-        return sendJson(res, 400, { error: 'Enter your Cloudflare Tunnel token or choose TryCloudflare / Local Only.' });
+        return sendJson(res, 400, { error: 'Enter your Cloudflare Tunnel token or choose TryCloudflare / Local / Custom Up.' });
       }
 
       const id = 'dep_' + crypto.randomUUID().slice(0, 8);
       const repoName = safeId(ghMatch[2], 'site');
       const repoDir = path.join(DIRS.deploys, `${repoName}_${id}`);
       const lanIp = getLanIp();
-
       const targetVmId = String(body.targetVmId || 'host').trim().slice(0, 64) || 'host';
       const targetVmName = String(body.targetVmName || 'Host').trim().slice(0, 64) || 'Host';
+      const initialRuntime = runtimeMode === 'PROOT_DEBIAN_ROOT'
+        ? (detectDebianRootfsInstalled() ? 'PROOT_DEBIAN_ROOT' : 'HOST')
+        : runtimeMode === 'QEMU_DEBIAN_ROOT'
+          ? 'QEMU_DEBIAN_ROOT'
+          : (detectDebianRootfsInstalled() ? 'PROOT_DEBIAN_ROOT' : 'HOST');
 
       const dep = {
         id,
@@ -1691,21 +1953,27 @@ const server = http.createServer(async (req, res) => {
         branch: branch || 'default',
         dir: repoDir,
         type: requestedType,
+        runtimeMode,
+        effectiveRuntime: initialRuntime,
         port,
         runAsRoot,
         targetVmId,
         targetVmName,
-        customSteps,
+        commandBlocks,
+        customSteps: commandBlocks.map((b) => b.script),
+        customUpScript,
         tunnelMode,
         localUrl: `http://127.0.0.1:${port}`,
         lanUrl: `http://${lanIp}:${port}`,
         publicUrl: null,
-        status: 'DEPLOYING',
+        status: 'CLONING',
         tunnelStatus: tunnelMode === 'LOCAL' ? 'OFF' : 'STARTING',
         pid: null,
         tunnelPid: null,
-        logs: [`[${nowIso().slice(11, 19)}] [INFO] Target VM: ${targetVmName} | Root: ${runAsRoot ? 'ON' : 'OFF'}`],
+        logs: [`${nowIso().slice(11, 19)} [SYSTEM] Target: ${targetVmName} | Runtime: ${initialRuntime} | Root: ${runAsRoot ? 'ON' : 'OFF'}`],
+        logEntries: [{ ts: nowIso().slice(11, 19), source: 'SYSTEM', level: 'INFO', message: `Target: ${targetVmName} | Runtime: ${initialRuntime} | Root: ${runAsRoot ? 'ON' : 'OFF'}` }],
         createdAt: nowIso(),
+        startedAt: null,
         error: null,
       };
       state.deploys = [dep, ...(state.deploys || [])].slice(0, 30);
@@ -1713,174 +1981,285 @@ const server = http.createServer(async (req, res) => {
       broadcast({ type: 'deploy', deploy: dep });
       sendJson(res, 202, { deploy: dep });
 
-      // Run clone -> custom steps -> start server -> optional tunnel asynchronously
       (async () => {
-        const isRootUid = typeof process.getuid === 'function' ? process.getuid() === 0 : false;
-        const sudoBin = whichBinary('sudo');
-        const dockerBin = whichBinary('docker');
-        const cfBin = whichBinary('cloudflared');
         try {
           fs.mkdirSync(DIRS.deploys, { recursive: true });
           const cloneArgs = ['clone', '--depth', '1'];
           if (branch) cloneArgs.push('-b', branch);
           cloneArgs.push(repoUrl, repoDir);
-          appendDeployLog(dep, `$ git ${cloneArgs.join(' ')}`);
+          appendDeployLog(dep, `$ git ${cloneArgs.join(' ')}`, 'BUILD', 'INFO');
           await new Promise((resolve, reject) => {
             const c = spawn(gitBin, cloneArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
-            c.stdout.on('data', (d) => appendDeployLog(dep, d.toString()));
-            c.stderr.on('data', (d) => appendDeployLog(dep, d.toString()));
+            c.stdout.on('data', (d) => appendDeployLog(dep, d.toString(), 'BUILD', 'INFO'));
+            c.stderr.on('data', (d) => appendDeployLog(dep, d.toString(), 'BUILD', 'INFO'));
             c.on('error', reject);
             c.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`git clone exited with code ${code}`))));
           });
 
           const finalType = requestedType === 'AUTO' ? detectDeployType(repoDir) : requestedType;
           dep.type = finalType;
-          appendDeployLog(dep, `[INFO] Detected project type: ${finalType}`);
+          if (runtimeMode === 'AUTO_DETECT') {
+            if ((finalType === 'DOCKER' || finalType === 'DOCKER_COMPOSE') && !whichBinary('docker')) {
+              dep.effectiveRuntime = 'QEMU_DEBIAN_ROOT';
+            } else if (detectDebianRootfsInstalled()) {
+              dep.effectiveRuntime = 'PROOT_DEBIAN_ROOT';
+            } else {
+              dep.effectiveRuntime = 'HOST';
+            }
+          }
+          appendDeployLog(dep, `Detected stack: ${finalType} → runtime: ${dep.effectiveRuntime}`, 'SYSTEM', 'INFO');
           saveState();
 
-          if (runAsRoot && !isRootUid && !sudoBin) {
-            appendDeployLog(dep, '[WARN] Root requested, but this host is non-rooted and sudo is unavailable. Running as current user.');
-          }
-
-          // Execute user's numbered custom commands ([1], [2], ...)
-          for (let i = 0; i < customSteps.length; i++) {
-            let cmdStr = customSteps[i];
-            const needsSudoWrap = runAsRoot && !isRootUid && sudoBin && !cmdStr.startsWith('sudo ');
-            if (needsSudoWrap) cmdStr = `sudo ${cmdStr}`;
-            appendDeployLog(dep, `[${i + 1}] $ ${cmdStr}`);
-            await new Promise((resolve, reject) => {
-              const step = spawn('/bin/sh', ['-c', cmdStr], { cwd: repoDir, stdio: ['ignore', 'pipe', 'pipe'] });
-              step.stdout.on('data', (d) => appendDeployLog(dep, d.toString()));
-              step.stderr.on('data', (d) => appendDeployLog(dep, d.toString()));
-              step.on('error', reject);
-              step.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`Step [${i + 1}] exited with code ${code}`))));
-            });
-          }
-
-          // Launch web service based on detected/selected type
-          const env = { ...process.env, PORT: String(port), HOST: '0.0.0.0' };
-          let appProc = null;
-          if (finalType === 'STATIC') {
-            const staticCode = `const http=require('http'),fs=require('fs'),path=require('path');const root=process.argv[1],port=Number(process.argv[2]);const m={'.html':'text/html','.js':'application/javascript','.css':'text/css','.json':'application/json','.png':'image/png','.jpg':'image/jpeg','.svg':'image/svg+xml','.ico':'image/x-icon'};http.createServer((q,r)=>{let u=(q.url||'/').split('?')[0];if(u==='/')u='/index.html';let f=path.join(root,path.normalize(u).replace(/^(\\.\\.[\\/\\\\])+/,''));if(!fs.existsSync(f)||fs.statSync(f).isDirectory())f=path.join(root,'index.html');if(!fs.existsSync(f)){r.writeHead(404);return r.end('Not found');}r.writeHead(200,{'Content-Type':m[path.extname(f)]||'application/octet-stream'});fs.createReadStream(f).pipe(r);}).listen(port,'0.0.0.0',()=>console.log('Static server listening on :'+port));`;
-            appProc = spawn(process.execPath, ['-e', staticCode, repoDir, String(port)], { cwd: repoDir, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
-          } else if (finalType === 'NODE') {
-            const npmBin = whichBinary('npm');
-            if (!npmBin) throw new Error('npm is not installed (Termux: pkg install nodejs).');
-            if (fs.existsSync(path.join(repoDir, 'package.json'))) {
-              appendDeployLog(dep, '$ npm install --no-audit --no-fund');
-              await new Promise((resolve, reject) => {
-                const inst = spawn(npmBin, ['install', '--no-audit', '--no-fund'], { cwd: repoDir, env, stdio: ['ignore', 'pipe', 'pipe'] });
-                inst.stdout.on('data', (d) => appendDeployLog(dep, d.toString()));
-                inst.stderr.on('data', (d) => appendDeployLog(dep, d.toString()));
-                inst.on('error', reject);
-                inst.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`npm install exited with code ${code}`))));
-              });
-            }
-            appProc = spawn(npmBin, ['start'], { cwd: repoDir, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
-          } else if (finalType === 'PYTHON') {
-            const pyBin = whichBinary('python3') || whichBinary('python');
-            if (!pyBin) throw new Error('python3 is not installed (Termux: pkg install python).');
-            const reqFile = path.join(repoDir, 'requirements.txt');
-            if (fs.existsSync(reqFile)) {
-              appendDeployLog(dep, `$ ${path.basename(pyBin)} -m pip install -r requirements.txt`);
-              await new Promise((resolve, reject) => {
-                const pip = spawn(pyBin, ['-m', 'pip', 'install', '-r', 'requirements.txt'], { cwd: repoDir, env, stdio: ['ignore', 'pipe', 'pipe'] });
-                pip.stdout.on('data', (d) => appendDeployLog(dep, d.toString()));
-                pip.stderr.on('data', (d) => appendDeployLog(dep, d.toString()));
-                pip.on('error', reject);
-                pip.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`pip install exited with code ${code}`))));
-              });
-            }
-            const entry = fs.existsSync(path.join(repoDir, 'app.py')) ? ['app.py'] : fs.existsSync(path.join(repoDir, 'main.py')) ? ['main.py'] : ['-m', 'http.server', String(port)];
-            appProc = spawn(pyBin, entry, { cwd: repoDir, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
-          } else if (finalType === 'DOCKER' || finalType === 'DOCKER_COMPOSE') {
-            if (!dockerBin) throw new Error('Docker is not installed on this host. Use a Linux VPS/host or choose Static/Node.js/Python.');
-            if (finalType === 'DOCKER_COMPOSE') {
-              appProc = spawn(dockerBin, ['compose', 'up', '--build'], { cwd: repoDir, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
-            } else {
-              const tag = `moonvm-${safeId(repoName).toLowerCase()}`;
-              appendDeployLog(dep, `$ docker build -t ${tag} .`);
-              await new Promise((resolve, reject) => {
-                const b = spawn(dockerBin, ['build', '-t', tag, '.'], { cwd: repoDir, env, stdio: ['ignore', 'pipe', 'pipe'] });
-                b.stdout.on('data', (d) => appendDeployLog(dep, d.toString()));
-                b.stderr.on('data', (d) => appendDeployLog(dep, d.toString()));
-                b.on('error', reject);
-                b.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`docker build exited with code ${code}`))));
-              });
-              appProc = spawn(dockerBin, ['run', '--rm', '-p', `${port}:${port}`, '-e', `PORT=${port}`, tag], { cwd: repoDir, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
-            }
-          } else {
-            throw new Error(`Unsupported deploy type: ${finalType}`);
-          }
-
-          appProc.stdout?.on('data', (d) => appendDeployLog(dep, d.toString()));
-          appProc.stderr?.on('data', (d) => appendDeployLog(dep, d.toString()));
-          appProc.unref();
-          dep.pid = appProc.pid;
-          dep.status = 'RUNNING';
-          const procEntry = { app: appProc, tunnel: null };
-          runningDeploys.set(id, procEntry);
-          appendDeployLog(dep, `[OK] Running on ${dep.localUrl} (LAN: ${dep.lanUrl})`);
-
-          // Optional Cloudflare Tunnel
-          if (tunnelMode === 'TRY_CLOUDFLARE') {
-            if (!cfBin) {
-              dep.tunnelStatus = 'ERROR';
-              appendDeployLog(dep, '[WARN] cloudflared not found on host. Install cloudflared to enable TryCloudflare.');
-            } else {
-              const tProc = spawn(cfBin, ['tunnel', '--no-autoupdate', '--url', `http://127.0.0.1:${port}`], { stdio: ['ignore', 'pipe', 'pipe'] });
-              procEntry.tunnel = tProc;
-              dep.tunnelPid = tProc.pid;
-              const scanUrl = (d) => {
-                const s = d.toString();
-                const m = s.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/i);
-                if (m) {
-                  dep.publicUrl = m[0];
-                  dep.tunnelStatus = 'RUNNING';
-                  saveState();
-                }
-                appendDeployLog(dep, s);
-              };
-              tProc.stdout?.on('data', scanUrl);
-              tProc.stderr?.on('data', scanUrl);
-              tProc.unref();
-              appendDeployLog(dep, '[INFO] Starting TryCloudflare quick tunnel...');
-            }
-          } else if (tunnelMode === 'CLOUDFLARE_TOKEN') {
-            // Token is NEVER logged or written to state.json
-            let tProc = null;
-            if (dockerBin) {
-              appendDeployLog(dep, '[INFO] Launching Docker: cloudflare/cloudflared:latest tunnel --no-autoupdate run --token [REDACTED]');
-              tProc = spawn(dockerBin, ['run', '--rm', '--network', 'host', 'cloudflare/cloudflared:latest', 'tunnel', '--no-autoupdate', 'run', '--token', cfToken], { stdio: ['ignore', 'pipe', 'pipe'] });
-            } else if (cfBin) {
-              appendDeployLog(dep, '[INFO] Launching cloudflared tunnel --no-autoupdate run --token [REDACTED]');
-              tProc = spawn(cfBin, ['tunnel', '--no-autoupdate', 'run', '--token', cfToken], { stdio: ['ignore', 'pipe', 'pipe'] });
-            } else {
-              dep.tunnelStatus = 'ERROR';
-              appendDeployLog(dep, '[ERROR] Neither docker nor cloudflared is installed for Cloudflare Tunnel.');
-            }
-            if (tProc) {
-              procEntry.tunnel = tProc;
-              dep.tunnelPid = tProc.pid;
-              dep.tunnelStatus = 'RUNNING';
-              tProc.stdout?.on('data', (d) => appendDeployLog(dep, d.toString().replaceAll(cfToken, '[REDACTED]')));
-              tProc.stderr?.on('data', (d) => appendDeployLog(dep, d.toString().replaceAll(cfToken, '[REDACTED]')));
-              tProc.unref();
-            }
-          }
-
-          saveState();
-          broadcast({ type: 'deploy', deploy: dep });
+          await launchDeployRuntime(dep, cfToken, true);
         } catch (err) {
           dep.status = 'ERROR';
           dep.error = err.message || 'Deploy failed';
           if (dep.tunnelStatus === 'STARTING') dep.tunnelStatus = 'OFF';
-          appendDeployLog(dep, `[ERROR] ${dep.error}`);
+          appendDeployLog(dep, dep.error, 'SYSTEM', 'ERROR');
           saveState();
           broadcast({ type: 'deploy', deploy: dep });
         }
       })();
       return;
+    }
+
+    if (req.method === 'POST' && p === '/api/deploys/restart') {
+      const body = await readJsonBody(req);
+      const dep = (state.deploys || []).find((d) => d.id === body.id);
+      if (!dep) return sendJson(res, 404, { error: 'Deployment not found' });
+      if (!dep.dir || !fs.existsSync(dep.dir)) return sendJson(res, 409, { error: 'Project directory missing.' });
+      stopDeployProcesses(dep.id);
+      dep.status = 'DEPLOYING';
+      dep.publicUrl = null;
+      appendDeployLog(dep, 'Restarting deployment...', 'SYSTEM', 'INFO');
+      saveState();
+      sendJson(res, 202, { deploy: dep });
+      (async () => {
+        try {
+          await launchDeployRuntime(dep, String(body.cloudflareToken || '').trim(), false);
+        } catch (err) {
+          dep.status = 'ERROR';
+          dep.error = err.message || 'Restart failed';
+          appendDeployLog(dep, dep.error, 'SYSTEM', 'ERROR');
+          saveState();
+          broadcast({ type: 'deploy', deploy: dep });
+        }
+      })();
+      return;
+    }
+
+    if (req.method === 'POST' && p === '/api/deploys/rebuild') {
+      const body = await readJsonBody(req);
+      const dep = (state.deploys || []).find((d) => d.id === body.id);
+      if (!dep) return sendJson(res, 404, { error: 'Deployment not found' });
+      if (!dep.dir || !fs.existsSync(dep.dir)) return sendJson(res, 409, { error: 'Project directory missing.' });
+      stopDeployProcesses(dep.id);
+      dep.status = 'BUILDING';
+      dep.publicUrl = null;
+      appendDeployLog(dep, 'Pulling latest changes & rebuilding...', 'BUILD', 'INFO');
+      saveState();
+      sendJson(res, 202, { deploy: dep });
+      (async () => {
+        try {
+          const gitBin = whichBinary('git');
+          if (gitBin && fs.existsSync(path.join(dep.dir, '.git'))) {
+            await spawnDeployScript(dep, 'git pull --ff-only || true', dep.dir, process.env, 'BUILD');
+          }
+          await launchDeployRuntime(dep, String(body.cloudflareToken || '').trim(), true);
+        } catch (err) {
+          dep.status = 'ERROR';
+          dep.error = err.message || 'Rebuild failed';
+          appendDeployLog(dep, dep.error, 'SYSTEM', 'ERROR');
+          saveState();
+          broadcast({ type: 'deploy', deploy: dep });
+        }
+      })();
+      return;
+    }
+
+    if (req.method === 'POST' && p === '/api/deploys/blocks') {
+      const body = await readJsonBody(req);
+      const dep = (state.deploys || []).find((d) => d.id === body.id);
+      if (!dep) return sendJson(res, 404, { error: 'Deployment not found' });
+      dep.commandBlocks = parseCommandBlocksInput(body);
+      dep.customSteps = dep.commandBlocks.map((b) => b.script);
+      if (typeof body.customUpScript === 'string') {
+        dep.customUpScript = body.customUpScript.replace(/\r\n/g, '\n').trim().slice(0, 4000);
+      }
+      appendDeployLog(dep, `Updated ${dep.commandBlocks.length} command block(s).`, 'SYSTEM', 'INFO');
+      saveState();
+      return sendJson(res, 200, { deploy: dep });
+    }
+
+    if (req.method === 'GET' && p === '/api/deploys/files') {
+      const dep = (state.deploys || []).find((d) => d.id === urlObj.searchParams.get('id'));
+      if (!dep) return sendJson(res, 404, { error: 'Deployment not found' });
+      if (!dep.dir || !fs.existsSync(dep.dir)) return sendJson(res, 409, { error: 'Project directory not created yet.' });
+      const { target, relative } = resolveDeploySubPath(dep, urlObj.searchParams.get('sub') || '');
+      if (!fs.existsSync(target) || !fs.statSync(target).isDirectory()) {
+        return sendJson(res, 404, { error: 'Directory not found.' });
+      }
+      const files = fs.readdirSync(target).map((name) => {
+        const full = path.join(target, name);
+        let st;
+        try { st = fs.statSync(full); } catch { return null; }
+        return {
+          name,
+          relativePath: relative ? `${relative}/${name}` : name,
+          isDirectory: st.isDirectory(),
+          sizeBytes: st.size,
+          modifiedMs: Math.round(st.mtimeMs),
+        };
+      }).filter(Boolean).sort((a, b) => Number(b.isDirectory) - Number(a.isDirectory) || a.name.localeCompare(b.name));
+      return sendJson(res, 200, { subPath: relative, files });
+    }
+
+    if (req.method === 'GET' && p === '/api/deploys/files/read') {
+      const dep = (state.deploys || []).find((d) => d.id === urlObj.searchParams.get('id'));
+      if (!dep) return sendJson(res, 404, { error: 'Deployment not found' });
+      const { target, relative } = resolveDeploySubPath(dep, urlObj.searchParams.get('path') || '');
+      if (!fs.existsSync(target) || fs.statSync(target).isDirectory()) {
+        return sendJson(res, 404, { error: 'File not found.' });
+      }
+      const stat = fs.statSync(target);
+      if (stat.size > 512 * 1024) {
+        return sendJson(res, 413, { error: 'File exceeds 512 KB editor limit.' });
+      }
+      const content = fs.readFileSync(target, 'utf8');
+      return sendJson(res, 200, { relativePath: relative, content, sizeBytes: stat.size });
+    }
+
+    if (req.method === 'POST' && p === '/api/deploys/files/write') {
+      const body = await readJsonBody(req);
+      const dep = (state.deploys || []).find((d) => d.id === body.id);
+      if (!dep) return sendJson(res, 404, { error: 'Deployment not found' });
+      const { target, relative } = resolveDeploySubPath(dep, body.path || '');
+      if (!relative) return sendJson(res, 400, { error: 'File path required.' });
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      const content = String(body.content ?? '');
+      fs.writeFileSync(target, content, 'utf8');
+      appendDeployLog(dep, `Saved file ${relative} (${Buffer.byteLength(content, 'utf8')} bytes)`, 'SYSTEM', 'INFO');
+      return sendJson(res, 200, { ok: true, relativePath: relative, sizeBytes: Buffer.byteLength(content, 'utf8') });
+    }
+
+    if (req.method === 'POST' && p === '/api/deploys/files/mkdir') {
+      const body = await readJsonBody(req);
+      const dep = (state.deploys || []).find((d) => d.id === body.id);
+      if (!dep) return sendJson(res, 404, { error: 'Deployment not found' });
+      const { target, relative } = resolveDeploySubPath(dep, body.path || '');
+      if (!relative) return sendJson(res, 400, { error: 'Folder name required.' });
+      fs.mkdirSync(target, { recursive: true });
+      return sendJson(res, 200, { ok: true, relativePath: relative });
+    }
+
+    if (req.method === 'POST' && p === '/api/deploys/files/delete') {
+      const body = await readJsonBody(req);
+      const dep = (state.deploys || []).find((d) => d.id === body.id);
+      if (!dep) return sendJson(res, 404, { error: 'Deployment not found' });
+      const { target, relative } = resolveDeploySubPath(dep, body.path || '');
+      if (!relative) return sendJson(res, 400, { error: 'Cannot delete workspace root.' });
+      if (fs.existsSync(target)) {
+        fs.rmSync(target, { recursive: true, force: true });
+        appendDeployLog(dep, `Deleted ${relative}`, 'SYSTEM', 'WARN');
+      }
+      return sendJson(res, 200, { ok: true, deleted: relative });
+    }
+
+    if (req.method === 'GET' && p === '/api/deploys/env') {
+      const dep = (state.deploys || []).find((d) => d.id === urlObj.searchParams.get('id'));
+      if (!dep) return sendJson(res, 404, { error: 'Deployment not found' });
+      const envFile = path.join(dep.dir, '.env');
+      const entries = [];
+      if (fs.existsSync(envFile)) {
+        const raw = fs.readFileSync(envFile, 'utf8');
+        for (const line of raw.split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (!trimmed || trimmed.startsWith('#')) continue;
+          const idx = trimmed.indexOf('=');
+          if (idx > 0) {
+            entries.push({ key: trimmed.slice(0, idx).trim(), value: trimmed.slice(idx + 1) });
+          }
+        }
+      }
+      return sendJson(res, 200, { entries });
+    }
+
+    if (req.method === 'POST' && p === '/api/deploys/env') {
+      const body = await readJsonBody(req);
+      const dep = (state.deploys || []).find((d) => d.id === body.id);
+      if (!dep) return sendJson(res, 404, { error: 'Deployment not found' });
+      if (!dep.dir || !fs.existsSync(dep.dir)) return sendJson(res, 409, { error: 'Project directory missing.' });
+      const entries = Array.isArray(body.entries) ? body.entries : [];
+      const lines = entries
+        .map((e) => ({ key: String(e.key || '').trim(), value: String(e.value ?? '').replace(/[\r\n]/g, '') }))
+        .filter((e) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(e.key))
+        .map((e) => `${e.key}=${e.value}`);
+      fs.writeFileSync(path.join(dep.dir, '.env'), lines.join('\n') + (lines.length ? '\n' : ''), 'utf8');
+      appendDeployLog(dep, `Updated .env (${lines.length} variable(s))`, 'SYSTEM', 'INFO');
+      return sendJson(res, 200, { ok: true, count: lines.length });
+    }
+
+    if (req.method === 'GET' && p === '/api/deploys/git') {
+      const dep = (state.deploys || []).find((d) => d.id === urlObj.searchParams.get('id'));
+      if (!dep) return sendJson(res, 404, { error: 'Deployment not found' });
+      const gitBin = whichBinary('git');
+      if (!gitBin || !fs.existsSync(path.join(dep.dir, '.git'))) {
+        return sendJson(res, 200, { branch: dep.branch || 'unknown', branches: [], status: 'Not a git repository', commits: [] });
+      }
+      const runGit = (args) => {
+        try { return execFileSync(gitBin, args, { cwd: dep.dir, encoding: 'utf8', timeout: 8000 }).trim(); } catch { return ''; }
+      };
+      const curBranch = runGit(['rev-parse', '--abbrev-ref', 'HEAD']) || dep.branch;
+      const branches = runGit(['branch', '-a']).split('\n').map((s) => s.replace(/^\*?\s*/, '').trim()).filter(Boolean).slice(0, 20);
+      const status = runGit(['status', '--short']) || 'Clean working tree';
+      const commits = runGit(['log', '-n', '10', '--oneline']).split('\n').filter(Boolean);
+      return sendJson(res, 200, { branch: curBranch, branches, status, commits });
+    }
+
+    if (req.method === 'POST' && p === '/api/deploys/git') {
+      const body = await readJsonBody(req);
+      const dep = (state.deploys || []).find((d) => d.id === body.id);
+      if (!dep) return sendJson(res, 404, { error: 'Deployment not found' });
+      const gitBin = whichBinary('git');
+      if (!gitBin) return sendJson(res, 400, { error: 'git binary not installed.' });
+      const action = String(body.action || 'pull').toLowerCase();
+      if (action === 'pull') {
+        const out = runCommandQuick(gitBin, ['-C', dep.dir, 'pull', '--ff-only']) || 'Already up to date.';
+        appendDeployLog(dep, `[git pull] ${out}`, 'BUILD', 'INFO');
+        return sendJson(res, 200, { ok: true, output: out });
+      }
+      if (action === 'checkout') {
+        const targetBranch = String(body.branch || '').trim();
+        if (!/^[a-zA-Z0-9._/\-]{1,80}$/.test(targetBranch)) {
+          return sendJson(res, 400, { error: 'Invalid branch name.' });
+        }
+        const out = runCommandQuick(gitBin, ['-C', dep.dir, 'checkout', targetBranch]) || `Switched to ${targetBranch}`;
+        dep.branch = targetBranch;
+        saveState();
+        appendDeployLog(dep, `[git checkout] ${out}`, 'BUILD', 'INFO');
+        return sendJson(res, 200, { ok: true, output: out });
+      }
+      return sendJson(res, 400, { error: `Unsupported git action: ${action}` });
+    }
+
+    if (req.method === 'GET' && p === '/api/deploys/ports') {
+      const dep = (state.deploys || []).find((d) => d.id === urlObj.searchParams.get('id'));
+      if (!dep) return sendJson(res, 404, { error: 'Deployment not found' });
+      const ss = whichBinary('ss');
+      const netstat = whichBinary('netstat');
+      const rawSockets = ss
+        ? runCommandQuick(ss, ['-tln'])
+        : netstat
+          ? runCommandQuick(netstat, ['-tln'])
+          : '';
+      const rawPs = runCommandQuick('/bin/sh', ['-c', 'ps -ef 2>/dev/null | head -n 40 || ps aux 2>/dev/null | head -n 40 || true']);
+      return sendJson(res, 200, {
+        port: dep.port,
+        appPid: dep.pid,
+        tunnelPid: dep.tunnelPid,
+        sockets: rawSockets.slice(0, 4000),
+        processes: rawPs.slice(0, 4000),
+      });
     }
 
     if (req.method === 'POST' && p === '/api/deploys/exec') {
@@ -1890,28 +2269,35 @@ const server = http.createServer(async (req, res) => {
       if (!dep.dir || !fs.existsSync(dep.dir)) {
         return sendJson(res, 409, { error: 'Deployment directory does not exist yet.' });
       }
-      const rawCmd = String(body.command || '').trim();
-      if (!rawCmd || rawCmd.length > 500) {
-        return sendJson(res, 400, { error: 'Enter a valid command (1-500 chars).' });
+      const rawCmd = String(body.command || '').replace(/\r\n/g, '\n').trim();
+      if (!rawCmd || rawCmd.length > 4000) {
+        return sendJson(res, 400, { error: 'Enter a valid command (1-4000 chars).' });
       }
-      const isRootUid = typeof process.getuid === 'function' ? process.getuid() === 0 : false;
-      const sudoBin = whichBinary('sudo');
-      const useSudo = Boolean(body.runAsRoot) && !isRootUid && Boolean(sudoBin) && !rawCmd.startsWith('sudo ');
-      const execCmd = useSudo ? `sudo ${rawCmd}` : rawCmd;
+      const requestedCwd = body.cwd ? resolveDeploySubPath(dep, body.cwd).target : dep.dir;
+      const runAsRoot = body.runAsRoot !== undefined ? Boolean(body.runAsRoot) : dep.runAsRoot;
+      const execDep = { ...dep, runAsRoot };
+      const inv = buildShellInvocation(execDep, rawCmd, requestedCwd);
       const tabLabel = String(body.terminalName || 'Terminal 1').slice(0, 24);
-      appendDeployLog(dep, `[${tabLabel}] $ ${execCmd}`);
+      appendDeployLog(dep, `[${tabLabel}] ${runAsRoot ? '#' : '$'} ${rawCmd}`, 'RUNTIME', 'INFO');
       const out = await new Promise((resolve) => {
         let buf = '';
-        const child = spawn('/bin/sh', ['-c', execCmd], { cwd: dep.dir, stdio: ['ignore', 'pipe', 'pipe'] });
-        const timer = setTimeout(() => { try { child.kill('SIGTERM'); } catch { /* ignore */ } buf += '\n[Timed out after 20s]'; }, 20000);
-        child.stdout.on('data', (d) => { if (buf.length < 32000) buf += d.toString(); });
-        child.stderr.on('data', (d) => { if (buf.length < 32000) buf += d.toString(); });
+        const child = spawn(inv.cmd, inv.args, { cwd: inv.proot ? undefined : requestedCwd, env: inv.env, stdio: ['ignore', 'pipe', 'pipe'] });
+        const timer = setTimeout(() => { try { child.kill('SIGTERM'); } catch { /* ignore */ } buf += '\n[Timed out after 30s]'; }, 30000);
+        child.stdout.on('data', (d) => { if (buf.length < 48000) buf += d.toString(); });
+        child.stderr.on('data', (d) => { if (buf.length < 48000) buf += d.toString(); });
         child.on('error', (err) => { clearTimeout(timer); resolve({ exitCode: -1, output: err.message }); });
         child.on('close', (code) => { clearTimeout(timer); resolve({ exitCode: code ?? 0, output: buf.trimEnd() }); });
       });
-      if (out.output) appendDeployLog(dep, `[${tabLabel}] exit=${out.exitCode}`);
+      appendDeployLog(dep, `[${tabLabel}] exit=${out.exitCode}`, 'RUNTIME', out.exitCode === 0 ? 'INFO' : 'WARN');
       saveState();
-      return sendJson(res, 200, { ok: out.exitCode === 0, exitCode: out.exitCode, output: out.output, command: execCmd, terminalName: tabLabel });
+      return sendJson(res, 200, {
+        ok: out.exitCode === 0,
+        exitCode: out.exitCode,
+        output: out.output,
+        command: rawCmd,
+        terminalName: tabLabel,
+        cwd: path.relative(dep.dir, requestedCwd).replace(/\\/g, '/'),
+      });
     }
 
     if (req.method === 'POST' && p === '/api/deploys/stop') {
@@ -1924,7 +2310,7 @@ const server = http.createServer(async (req, res) => {
       dep.pid = null;
       dep.tunnelPid = null;
       dep.publicUrl = null;
-      appendDeployLog(dep, '[INFO] Deployment stopped.');
+      appendDeployLog(dep, 'Deployment stopped.', 'SYSTEM', 'INFO');
       saveState();
       return sendJson(res, 200, { deploy: dep });
     }
@@ -1934,7 +2320,7 @@ const server = http.createServer(async (req, res) => {
       const dep = (state.deploys || []).find((d) => d.id === body.id);
       if (!dep) return sendJson(res, 404, { error: 'Deployment not found' });
       dep.runAsRoot = Boolean(body.runAsRoot);
-      appendDeployLog(dep, `[INFO] Root permission on ${dep.targetVmName || 'Host'} set to ${dep.runAsRoot ? 'ON' : 'OFF'}`);
+      appendDeployLog(dep, `Root permission on ${dep.targetVmName || 'Host'} set to ${dep.runAsRoot ? 'ON' : 'OFF'}`, 'SYSTEM', 'INFO');
       saveState();
       return sendJson(res, 200, { deploy: dep });
     }

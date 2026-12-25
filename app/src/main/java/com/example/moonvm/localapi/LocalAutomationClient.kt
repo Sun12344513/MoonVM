@@ -122,7 +122,54 @@ data class DeployEnvInfo(
     val hasNpm: Boolean = false,
     val hasPython: Boolean = false,
     val hasDocker: Boolean = false,
-    val hasCloudflared: Boolean = false
+    val hasCloudflared: Boolean = false,
+    val hasProotDistro: Boolean = false,
+    val hasDebianRootfs: Boolean = false,
+    val hasQemu: Boolean = false,
+    val hasQemuImg: Boolean = false
+)
+
+data class DeployCommandBlock(
+    val id: String,
+    val title: String,
+    val script: String,
+    val enabled: Boolean = true,
+    val kind: String = "CUSTOM" // SETUP | BUILD | RUN | EXPOSE | CUSTOM
+)
+
+data class DeployLogEntry(
+    val ts: String,
+    val source: String, // BUILD | RUNTIME | TUNNEL | SYSTEM
+    val level: String,  // INFO | WARN | ERROR
+    val message: String
+)
+
+data class DeployFileEntry(
+    val name: String,
+    val relativePath: String,
+    val isDirectory: Boolean,
+    val sizeBytes: Long,
+    val modifiedMs: Long
+)
+
+data class DeployEnvVar(
+    val key: String,
+    val value: String
+)
+
+data class DeployGitInfo(
+    val branch: String = "unknown",
+    val branches: List<String> = emptyList(),
+    val status: String = "",
+    val commits: List<String> = emptyList()
+)
+
+data class DeployPortsInfo(
+    val port: Int = 8080,
+    val appPid: Int? = null,
+    val tunnelPid: Int? = null,
+    val sockets: String = "",
+    val processes: String = ""
 )
 
 data class DeployRecord(
@@ -132,11 +179,15 @@ data class DeployRecord(
     val branch: String,
     val dir: String,
     val type: String,
+    val runtimeMode: String = "AUTO_DETECT",
+    val effectiveRuntime: String = "HOST",
     val port: Int,
     val runAsRoot: Boolean,
     val targetVmId: String = "host",
     val targetVmName: String = "Host",
+    val commandBlocks: List<DeployCommandBlock> = emptyList(),
     val customSteps: List<String> = emptyList(),
+    val customUpScript: String = "",
     val tunnelMode: String,
     val localUrl: String,
     val lanUrl: String,
@@ -144,7 +195,10 @@ data class DeployRecord(
     val status: String,
     val tunnelStatus: String,
     val pid: Int?,
+    val tunnelPid: Int? = null,
+    val startedAt: String? = null,
     val logs: List<String> = emptyList(),
+    val logEntries: List<DeployLogEntry> = emptyList(),
     val error: String? = null
 )
 
@@ -153,7 +207,8 @@ data class DeployExecResult(
     val exitCode: Int,
     val output: String,
     val command: String,
-    val terminalName: String
+    val terminalName: String,
+    val cwd: String = ""
 )
 
 /**
@@ -556,7 +611,11 @@ class LocalAutomationClient {
                     hasNpm = e.optBoolean("hasNpm", false),
                     hasPython = e.optBoolean("hasPython", false),
                     hasDocker = e.optBoolean("hasDocker", false),
-                    hasCloudflared = e.optBoolean("hasCloudflared", false)
+                    hasCloudflared = e.optBoolean("hasCloudflared", false),
+                    hasProotDistro = e.optBoolean("hasProotDistro", false),
+                    hasDebianRootfs = e.optBoolean("hasDebianRootfs", false),
+                    hasQemu = e.optBoolean("hasQemu", false),
+                    hasQemuImg = e.optBoolean("hasQemuImg", false)
                 )
                 Result.success(list to env)
             }
@@ -573,23 +632,223 @@ class LocalAutomationClient {
         tunnelMode: String,
         cloudflareToken: String,
         runAsRoot: Boolean,
-        commands: List<String>,
+        commandBlocks: List<DeployCommandBlock>,
+        runtimeMode: String = "AUTO_DETECT",
+        customUpScript: String = "",
+        name: String = "",
         targetVmId: String = "host",
         targetVmName: String = "Host"
     ): Result<DeployRecord> {
+        val blocksArr = JSONArray().apply {
+            commandBlocks.filter { it.script.isNotBlank() }.forEach { b ->
+                put(
+                    JSONObject()
+                        .put("id", b.id)
+                        .put("title", b.title)
+                        .put("script", b.script)
+                        .put("enabled", b.enabled)
+                        .put("kind", b.kind)
+                )
+            }
+        }
         val payload = JSONObject()
             .put("repoUrl", repoUrl.trim())
             .put("branch", branch.trim())
+            .put("name", name.trim())
             .put("type", type)
+            .put("runtimeMode", runtimeMode)
             .put("port", port)
             .put("tunnelMode", tunnelMode)
             .put("cloudflareToken", cloudflareToken.trim())
+            .put("customUpScript", customUpScript.trim())
             .put("runAsRoot", runAsRoot)
             .put("targetVmId", targetVmId)
             .put("targetVmName", targetVmName)
-            .put("commands", JSONArray(commands.filter { it.isNotBlank() }))
+            .put("commandBlocks", blocksArr)
         return postAction("/api/deploys/start", payload).map { json ->
             parseDeploy(json.getJSONObject("deploy"))
+        }
+    }
+
+    suspend fun restartDeploy(id: String, cloudflareToken: String = ""): Result<DeployRecord> =
+        postAction(
+            "/api/deploys/restart",
+            JSONObject().put("id", id).put("cloudflareToken", cloudflareToken)
+        ).map { parseDeploy(it.getJSONObject("deploy")) }
+
+    suspend fun rebuildDeploy(id: String, cloudflareToken: String = ""): Result<DeployRecord> =
+        postAction(
+            "/api/deploys/rebuild",
+            JSONObject().put("id", id).put("cloudflareToken", cloudflareToken)
+        ).map { parseDeploy(it.getJSONObject("deploy")) }
+
+    suspend fun saveDeployBlocks(
+        id: String,
+        commandBlocks: List<DeployCommandBlock>,
+        customUpScript: String
+    ): Result<DeployRecord> {
+        val blocksArr = JSONArray().apply {
+            commandBlocks.forEach { b ->
+                put(
+                    JSONObject()
+                        .put("id", b.id)
+                        .put("title", b.title)
+                        .put("script", b.script)
+                        .put("enabled", b.enabled)
+                        .put("kind", b.kind)
+                )
+            }
+        }
+        return postAction(
+            "/api/deploys/blocks",
+            JSONObject().put("id", id).put("commandBlocks", blocksArr).put("customUpScript", customUpScript)
+        ).map { parseDeploy(it.getJSONObject("deploy")) }
+    }
+
+    suspend fun listDeployFiles(id: String, subPath: String = ""): Result<Pair<String, List<DeployFileEntry>>> = withContext(Dispatchers.IO) {
+        try {
+            val eId = java.net.URLEncoder.encode(id, "UTF-8")
+            val eSub = java.net.URLEncoder.encode(subPath, "UTF-8")
+            client.newCall(authRequest("/api/deploys/files?id=$eId&sub=$eSub")).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                val json = if (raw.isNotBlank()) JSONObject(raw) else JSONObject()
+                if (!resp.isSuccessful) {
+                    return@withContext Result.failure(IllegalStateException(json.optString("error", "HTTP ${resp.code}")))
+                }
+                val arr = json.optJSONArray("files") ?: JSONArray()
+                val list = (0 until arr.length()).map { i ->
+                    val o = arr.getJSONObject(i)
+                    DeployFileEntry(
+                        name = o.optString("name"),
+                        relativePath = o.optString("relativePath"),
+                        isDirectory = o.optBoolean("isDirectory", false),
+                        sizeBytes = o.optLong("sizeBytes", 0L),
+                        modifiedMs = o.optLong("modifiedMs", 0L)
+                    )
+                }
+                Result.success(json.optString("subPath", subPath) to list)
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun readDeployFile(id: String, relPath: String): Result<String> = withContext(Dispatchers.IO) {
+        try {
+            val eId = java.net.URLEncoder.encode(id, "UTF-8")
+            val ePath = java.net.URLEncoder.encode(relPath, "UTF-8")
+            client.newCall(authRequest("/api/deploys/files/read?id=$eId&path=$ePath")).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                val json = if (raw.isNotBlank()) JSONObject(raw) else JSONObject()
+                if (!resp.isSuccessful) {
+                    return@withContext Result.failure(IllegalStateException(json.optString("error", "HTTP ${resp.code}")))
+                }
+                Result.success(json.optString("content"))
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun writeDeployFile(id: String, relPath: String, content: String): Result<Unit> =
+        postAction(
+            "/api/deploys/files/write",
+            JSONObject().put("id", id).put("path", relPath).put("content", content)
+        ).map { }
+
+    suspend fun mkdirDeploy(id: String, relPath: String): Result<Unit> =
+        postAction(
+            "/api/deploys/files/mkdir",
+            JSONObject().put("id", id).put("path", relPath)
+        ).map { }
+
+    suspend fun deleteDeployFile(id: String, relPath: String): Result<Unit> =
+        postAction(
+            "/api/deploys/files/delete",
+            JSONObject().put("id", id).put("path", relPath)
+        ).map { }
+
+    suspend fun getDeployEnv(id: String): Result<List<DeployEnvVar>> = withContext(Dispatchers.IO) {
+        try {
+            val eId = java.net.URLEncoder.encode(id, "UTF-8")
+            client.newCall(authRequest("/api/deploys/env?id=$eId")).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                val json = if (raw.isNotBlank()) JSONObject(raw) else JSONObject()
+                if (!resp.isSuccessful) {
+                    return@withContext Result.failure(IllegalStateException(json.optString("error", "HTTP ${resp.code}")))
+                }
+                val arr = json.optJSONArray("entries") ?: JSONArray()
+                val list = (0 until arr.length()).map { i ->
+                    val o = arr.getJSONObject(i)
+                    DeployEnvVar(key = o.optString("key"), value = o.optString("value"))
+                }
+                Result.success(list)
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun saveDeployEnv(id: String, entries: List<DeployEnvVar>): Result<Int> {
+        val arr = JSONArray().apply {
+            entries.forEach { put(JSONObject().put("key", it.key).put("value", it.value)) }
+        }
+        return postAction("/api/deploys/env", JSONObject().put("id", id).put("entries", arr))
+            .map { it.optInt("count", 0) }
+    }
+
+    suspend fun getDeployGit(id: String): Result<DeployGitInfo> = withContext(Dispatchers.IO) {
+        try {
+            val eId = java.net.URLEncoder.encode(id, "UTF-8")
+            client.newCall(authRequest("/api/deploys/git?id=$eId")).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                val json = if (raw.isNotBlank()) JSONObject(raw) else JSONObject()
+                if (!resp.isSuccessful) {
+                    return@withContext Result.failure(IllegalStateException(json.optString("error", "HTTP ${resp.code}")))
+                }
+                val bArr = json.optJSONArray("branches") ?: JSONArray()
+                val cArr = json.optJSONArray("commits") ?: JSONArray()
+                Result.success(
+                    DeployGitInfo(
+                        branch = json.optString("branch", "unknown"),
+                        branches = (0 until bArr.length()).map { bArr.optString(it) },
+                        status = json.optString("status"),
+                        commits = (0 until cArr.length()).map { cArr.optString(it) }
+                    )
+                )
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun runDeployGitAction(id: String, action: String, branch: String = ""): Result<String> =
+        postAction(
+            "/api/deploys/git",
+            JSONObject().put("id", id).put("action", action).put("branch", branch)
+        ).map { it.optString("output") }
+
+    suspend fun getDeployPorts(id: String): Result<DeployPortsInfo> = withContext(Dispatchers.IO) {
+        try {
+            val eId = java.net.URLEncoder.encode(id, "UTF-8")
+            client.newCall(authRequest("/api/deploys/ports?id=$eId")).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                val json = if (raw.isNotBlank()) JSONObject(raw) else JSONObject()
+                if (!resp.isSuccessful) {
+                    return@withContext Result.failure(IllegalStateException(json.optString("error", "HTTP ${resp.code}")))
+                }
+                Result.success(
+                    DeployPortsInfo(
+                        port = json.optInt("port", 8080),
+                        appPid = if (json.isNull("appPid")) null else json.optInt("appPid"),
+                        tunnelPid = if (json.isNull("tunnelPid")) null else json.optInt("tunnelPid"),
+                        sockets = json.optString("sockets"),
+                        processes = json.optString("processes")
+                    )
+                )
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
         }
     }
 
@@ -597,20 +856,23 @@ class LocalAutomationClient {
         id: String,
         command: String,
         runAsRoot: Boolean,
-        terminalName: String
+        terminalName: String,
+        cwd: String = ""
     ): Result<DeployExecResult> {
         val payload = JSONObject()
             .put("id", id)
             .put("command", command)
             .put("runAsRoot", runAsRoot)
             .put("terminalName", terminalName)
+            .put("cwd", cwd)
         return postAction("/api/deploys/exec", payload).map { json ->
             DeployExecResult(
                 ok = json.optBoolean("ok", false),
                 exitCode = json.optInt("exitCode", -1),
                 output = json.optString("output"),
                 command = json.optString("command", command),
-                terminalName = json.optString("terminalName", terminalName)
+                terminalName = json.optString("terminalName", terminalName),
+                cwd = json.optString("cwd", cwd)
             )
         }
     }
@@ -724,8 +986,29 @@ class LocalAutomationClient {
     )
 
     private fun parseDeploy(o: JSONObject): DeployRecord {
+        val blocksArr = o.optJSONArray("commandBlocks") ?: JSONArray()
         val stepsArr = o.optJSONArray("customSteps") ?: JSONArray()
         val logsArr = o.optJSONArray("logs") ?: JSONArray()
+        val logEntriesArr = o.optJSONArray("logEntries") ?: JSONArray()
+        val parsedBlocks = (0 until blocksArr.length()).mapNotNull { i ->
+            val b = blocksArr.optJSONObject(i) ?: return@mapNotNull null
+            DeployCommandBlock(
+                id = b.optString("id", "blk_${i + 1}"),
+                title = b.optString("title", "Command ${i + 1}"),
+                script = b.optString("script"),
+                enabled = b.optBoolean("enabled", true),
+                kind = b.optString("kind", "CUSTOM")
+            )
+        }
+        val parsedLogEntries = (0 until logEntriesArr.length()).mapNotNull { i ->
+            val e = logEntriesArr.optJSONObject(i) ?: return@mapNotNull null
+            DeployLogEntry(
+                ts = e.optString("ts"),
+                source = e.optString("source", "SYSTEM"),
+                level = e.optString("level", "INFO"),
+                message = e.optString("message")
+            )
+        }
         return DeployRecord(
             id = o.optString("id"),
             name = o.optString("name"),
@@ -733,11 +1016,15 @@ class LocalAutomationClient {
             branch = o.optString("branch", "default"),
             dir = o.optString("dir"),
             type = o.optString("type", "AUTO"),
+            runtimeMode = o.optString("runtimeMode", "AUTO_DETECT"),
+            effectiveRuntime = o.optString("effectiveRuntime", "HOST"),
             port = o.optInt("port", 8080),
             runAsRoot = o.optBoolean("runAsRoot", true),
             targetVmId = o.optString("targetVmId", "host").ifBlank { "host" },
             targetVmName = o.optString("targetVmName", "Host").ifBlank { "Host" },
+            commandBlocks = parsedBlocks,
             customSteps = (0 until stepsArr.length()).map { stepsArr.optString(it) },
+            customUpScript = o.optString("customUpScript"),
             tunnelMode = o.optString("tunnelMode", "LOCAL"),
             localUrl = o.optString("localUrl", "http://127.0.0.1:8080"),
             lanUrl = o.optString("lanUrl", "http://127.0.0.1:8080"),
@@ -745,7 +1032,10 @@ class LocalAutomationClient {
             status = o.optString("status", "STOPPED"),
             tunnelStatus = o.optString("tunnelStatus", "OFF"),
             pid = if (o.isNull("pid")) null else o.optInt("pid"),
+            tunnelPid = if (o.isNull("tunnelPid")) null else o.optInt("tunnelPid"),
+            startedAt = o.optString("startedAt").takeIf { it.isNotBlank() && it != "null" },
             logs = (0 until logsArr.length()).map { logsArr.optString(it) },
+            logEntries = parsedLogEntries,
             error = o.optString("error").takeIf { it.isNotBlank() && it != "null" }
         )
     }

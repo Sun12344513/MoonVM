@@ -2188,6 +2188,53 @@ class MoonVmViewModel(
         }
     }
 
+    fun autoProvisionDeployEnvOverSsh(
+        installDebianRootfs: Boolean = true,
+        installQemuTools: Boolean = false,
+        onDone: (Result<Unit>) -> Unit = {}
+    ) {
+        val hosts = (hostsState.value as? UiState.Success)?.data ?: emptyList()
+        val host = hosts.firstOrNull { it.id == _selectedHostId.value } ?: hosts.firstOrNull()
+        val cfg = host?.let { buildSshConfigForHost(it) }
+        if (host == null || cfg == null) {
+            val err = IllegalStateException("Connect a Termux SSH host first.")
+            notify(err.message ?: "SSH host required")
+            onDone(Result.failure(err))
+            return
+        }
+        viewModelScope.launch {
+            _deployBusy.value = true
+            addLog(LogCategory.SETUP, LogLevel.INFO, "Auto-provisioning real root Deploy env over SSH (${host.address}:${host.sshPort})...")
+            val provRes = autoSetupRunner.provisionDeployRootEnv(cfg, installDebianRootfs, installQemuTools)
+            if (provRes.isSuccess) {
+                if (autoSetupRunner.deployScriptsAndServer(cfg).isSuccess) {
+                    val token = autoSetupRunner.startServerAndReadToken(cfg).getOrNull()
+                    if (!token.isNullOrBlank()) {
+                        saveLocalApiConfig("http://127.0.0.1:7788", token)
+                    }
+                }
+                refreshDeploys()
+                notify("Termux root environment ready!")
+            } else {
+                notify("Provisioning failed: ${provRes.exceptionOrNull()?.message?.take(120)}")
+            }
+            _deployBusy.value = false
+            onDone(provRes)
+        }
+    }
+
+    fun hasActiveSshHost(): Boolean {
+        val hosts = (hostsState.value as? UiState.Success)?.data ?: emptyList()
+        val target = hosts.firstOrNull { it.id == _selectedHostId.value } ?: hosts.firstOrNull()
+        return target != null && buildSshConfigForHost(target) != null
+    }
+
+    fun activeSshSummary(): String {
+        val hosts = (hostsState.value as? UiState.Success)?.data ?: emptyList()
+        val target = hosts.firstOrNull { it.id == _selectedHostId.value } ?: hosts.firstOrNull() ?: return "No SSH host configured"
+        return "${target.username}@${target.address}:${target.sshPort}"
+    }
+
     fun startDeploy(
         repoUrl: String,
         branch: String,
@@ -2196,22 +2243,56 @@ class MoonVmViewModel(
         tunnelMode: String,
         cloudflareToken: String,
         runAsRoot: Boolean,
-        commands: List<String>,
+        commandBlocks: List<com.example.moonvm.localapi.DeployCommandBlock>,
+        runtimeMode: String = "AUTO_DETECT",
+        customUpScript: String = "",
+        name: String = "",
         targetVmId: String = "host",
-        targetVmName: String = "Host"
+        targetVmName: String = "Host",
+        onStarted: (DeployRecord) -> Unit = {}
     ) {
         viewModelScope.launch {
             _deployBusy.value = true
             setVmDeployRoot(targetVmId, runAsRoot)
+            // If Local API is offline but Termux SSH is configured, auto-deploy & start server first!
+            if (!localServerStatus.value.authorized) {
+                val hosts = (hostsState.value as? UiState.Success)?.data ?: emptyList()
+                val host = hosts.firstOrNull { it.id == _selectedHostId.value } ?: hosts.firstOrNull()
+                val cfg = host?.let { buildSshConfigForHost(it) }
+                if (cfg != null) {
+                    notify("Connecting Termux SSH & launching automation server...")
+                    if (autoSetupRunner.deployScriptsAndServer(cfg).isSuccess) {
+                        val token = autoSetupRunner.startServerAndReadToken(cfg).getOrNull()
+                        if (!token.isNullOrBlank()) {
+                            localApi.baseUrl = "http://127.0.0.1:7788"
+                            localApi.apiToken = token
+                            localPrefs.edit().putString("local_api_url", localApi.baseUrl).putString("local_api_token", token).apply()
+                            runCatching { localApi.fetchSystem() }
+                        }
+                    }
+                }
+            }
             val res = localApi.startDeploy(
-                repoUrl, branch, type, port, tunnelMode, cloudflareToken,
-                runAsRoot, commands, targetVmId, targetVmName
+                repoUrl = repoUrl,
+                branch = branch,
+                type = type,
+                port = port,
+                tunnelMode = tunnelMode,
+                cloudflareToken = cloudflareToken,
+                runAsRoot = runAsRoot,
+                commandBlocks = commandBlocks,
+                runtimeMode = runtimeMode,
+                customUpScript = customUpScript,
+                name = name,
+                targetVmId = targetVmId,
+                targetVmName = targetVmName
             )
             _deployBusy.value = false
             res.onSuccess { dep ->
                 _deploys.value = listOf(dep) + _deploys.value.filterNot { it.id == dep.id }
-                addLog(LogCategory.SYSTEM, LogLevel.INFO, "Deploy started: ${dep.name} on $targetVmName (root=$runAsRoot)")
+                addLog(LogCategory.SYSTEM, LogLevel.INFO, "Deploy started: ${dep.name} [$runtimeMode] root=$runAsRoot")
                 notify("Deploying ${dep.name}...")
+                onStarted(dep)
                 refreshDeploys()
             }.onFailure { err ->
                 addLog(LogCategory.SYSTEM, LogLevel.ERROR, "Deploy failed: ${err.message}")
@@ -2219,6 +2300,57 @@ class MoonVmViewModel(
             }
         }
     }
+
+    fun restartDeploy(id: String, cloudflareToken: String = "") {
+        viewModelScope.launch {
+            localApi.restartDeploy(id, cloudflareToken)
+                .onSuccess { dep ->
+                    _deploys.value = _deploys.value.map { if (it.id == dep.id) dep else it }
+                    notify("Restarting ${dep.name}...")
+                    refreshDeploys()
+                }
+                .onFailure { notify("Restart failed: ${it.message}") }
+        }
+    }
+
+    fun rebuildDeploy(id: String, cloudflareToken: String = "") {
+        viewModelScope.launch {
+            localApi.rebuildDeploy(id, cloudflareToken)
+                .onSuccess { dep ->
+                    _deploys.value = _deploys.value.map { if (it.id == dep.id) dep else it }
+                    notify("Rebuilding ${dep.name}...")
+                    refreshDeploys()
+                }
+                .onFailure { notify("Rebuild failed: ${it.message}") }
+        }
+    }
+
+    fun saveDeployBlocks(
+        id: String,
+        commandBlocks: List<com.example.moonvm.localapi.DeployCommandBlock>,
+        customUpScript: String,
+        onDone: (Result<DeployRecord>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val res = localApi.saveDeployBlocks(id, commandBlocks, customUpScript)
+            res.onSuccess { dep ->
+                _deploys.value = _deploys.value.map { if (it.id == dep.id) dep else it }
+                notify("Saved command blocks")
+            }.onFailure { notify("Save failed: ${it.message}") }
+            onDone(res)
+        }
+    }
+
+    suspend fun listDeployFiles(id: String, subPath: String = "") = localApi.listDeployFiles(id, subPath)
+    suspend fun readDeployFile(id: String, relPath: String) = localApi.readDeployFile(id, relPath)
+    suspend fun writeDeployFile(id: String, relPath: String, content: String) = localApi.writeDeployFile(id, relPath, content)
+    suspend fun mkdirDeploy(id: String, relPath: String) = localApi.mkdirDeploy(id, relPath)
+    suspend fun deleteDeployFile(id: String, relPath: String) = localApi.deleteDeployFile(id, relPath)
+    suspend fun getDeployEnv(id: String) = localApi.getDeployEnv(id)
+    suspend fun saveDeployEnv(id: String, entries: List<com.example.moonvm.localapi.DeployEnvVar>) = localApi.saveDeployEnv(id, entries)
+    suspend fun getDeployGit(id: String) = localApi.getDeployGit(id)
+    suspend fun runDeployGitAction(id: String, action: String, branch: String = "") = localApi.runDeployGitAction(id, action, branch)
+    suspend fun getDeployPorts(id: String) = localApi.getDeployPorts(id)
 
     fun setDeployRoot(id: String, runAsRoot: Boolean) {
         viewModelScope.launch {
@@ -2237,10 +2369,11 @@ class MoonVmViewModel(
         command: String,
         runAsRoot: Boolean,
         terminalName: String,
+        cwd: String = "",
         onResult: (Result<DeployExecResult>) -> Unit
     ) {
         viewModelScope.launch {
-            val res = localApi.execDeployCommand(id, command, runAsRoot, terminalName)
+            val res = localApi.execDeployCommand(id, command, runAsRoot, terminalName, cwd)
             onResult(res)
             refreshDeploys()
         }

@@ -313,7 +313,7 @@ fun SettingsScreen(
         // VM Guest Accounts (root / administrator / user inside Virtual Machines — NOT app login)
         GlassCard(modifier = Modifier.fillMaxWidth()) {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("Per-VM Accounts", style = MaterialTheme.typography.titleMedium)
+                Text("Per-VM Accounts", style = MaterialTheme.typography.titleMedium, color = com.example.ui.theme.TextPrimary)
                 Text(
                     "root, administrator, and user accounts are created separately inside each VM card under the VMs tab -> Users.",
                     style = MaterialTheme.typography.bodySmall,
@@ -324,7 +324,7 @@ fun SettingsScreen(
 
         // Background Running & VM Audio
         GlassCard(modifier = Modifier.fillMaxWidth()) {
-            Text("Background Running & VM Audio", style = MaterialTheme.typography.titleMedium)
+            Text("Background Running & VM Audio", style = MaterialTheme.typography.titleMedium, color = com.example.ui.theme.TextPrimary)
             Spacer(Modifier.height(8.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -332,12 +332,12 @@ fun SettingsScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("Background Running", style = MaterialTheme.typography.titleSmall)
+                    Text("Background Running", style = MaterialTheme.typography.titleSmall, color = com.example.ui.theme.TextPrimary)
                     Text(
                         if (backgroundEnabled) "ON — Foreground keep-alive service active"
                         else "OFF — App may pause when minimized",
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (backgroundEnabled) StatusRunning else TextMuted
+                        color = if (backgroundEnabled) StatusRunning else TextSecondary
                     )
                 }
                 Switch(
@@ -359,8 +359,8 @@ fun SettingsScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("VM Audio (${audioState.statusText})", style = MaterialTheme.typography.titleSmall)
-                    Text("Termux PulseAudio TCP :${audioState.port}", style = MaterialTheme.typography.labelSmall, color = TextMuted)
+                    Text("VM Audio (${audioState.statusText})", style = MaterialTheme.typography.titleSmall, color = com.example.ui.theme.TextPrimary)
+                    Text("Termux PulseAudio TCP :${audioState.port}", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     OutlinedButton(
@@ -370,14 +370,14 @@ fun SettingsScreen(
                         },
                         modifier = Modifier.height(48.dp)
                     ) {
-                        Icon(Icons.Outlined.VolumeUp, null, Modifier.size(16.dp))
+                        Icon(Icons.Outlined.VolumeUp, null, Modifier.size(16.dp), tint = LuminousCyan)
                         Spacer(Modifier.width(4.dp))
-                        Text(if (audioState.connected) "Off" else "Start")
+                        Text(if (audioState.connected) "Off" else "Start", color = com.example.ui.theme.TextPrimary)
                     }
                     OutlinedButton(
                         onClick = { viewModel.audioPlayer.setMuted(!audioState.muted) },
                         modifier = Modifier.height(48.dp)
-                    ) { Text(if (audioState.muted) "Unmute" else "Mute") }
+                    ) { Text(if (audioState.muted) "Unmute" else "Mute", color = com.example.ui.theme.TextPrimary) }
                 }
             }
             Spacer(Modifier.height(6.dp))
@@ -414,7 +414,7 @@ fun SettingsScreen(
         }
 
         GlassCard(modifier = Modifier.fillMaxWidth()) {
-            Text("Local Termux Automation Server", style = MaterialTheme.typography.titleMedium)
+            Text("Local Termux Automation Server", style = MaterialTheme.typography.titleMedium, color = com.example.ui.theme.TextPrimary)
             Spacer(Modifier.height(4.dp))
             Text(
                 when {
@@ -454,7 +454,7 @@ fun SettingsScreen(
         }
 
         GlassCard(modifier = Modifier.fillMaxWidth()) {
-            Text("Workstation Preferences", style = MaterialTheme.typography.titleMedium)
+            Text("Workstation Preferences", style = MaterialTheme.typography.titleMedium, color = com.example.ui.theme.TextPrimary)
             Spacer(Modifier.height(10.dp))
             Text("Default VNC Scaling", style = MaterialTheme.typography.labelMedium, color = TextSecondary)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -488,7 +488,7 @@ fun SettingsScreen(
         }
 
         GlassCard(modifier = Modifier.fillMaxWidth()) {
-            Text("Deployment Scripts & Configs", style = MaterialTheme.typography.titleMedium)
+            Text("Deployment Scripts & Configs", style = MaterialTheme.typography.titleMedium, color = com.example.ui.theme.TextPrimary)
             Text("Real scripts for Android Termux, Debian 12+, Ubuntu LTS & Docker.", style = MaterialTheme.typography.bodySmall, color = TextMuted)
             Spacer(Modifier.height(8.dp))
             Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
