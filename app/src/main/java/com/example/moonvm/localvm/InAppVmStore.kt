@@ -23,7 +23,8 @@ data class InAppVm(
     val defaultUser: String,
     val createdAtMs: Long,
     val rootfsPath: String,
-    val diskFilePath: String
+    val diskFilePath: String,
+    val attachedImagePath: String? = null
 )
 
 data class InAppSnapshot(
@@ -58,7 +59,8 @@ class InAppVmStore(context: Context) {
         ramMb: Int,
         diskGb: Int,
         audioEnabled: Boolean,
-        defaultUser: String
+        defaultUser: String,
+        attachedImagePath: String? = null
     ): InAppVm {
         val id = "inapp_" + UUID.randomUUID().toString().take(8)
         val vmDir = File(baseDir, id).apply { mkdirs() }
@@ -98,7 +100,8 @@ class InAppVmStore(context: Context) {
             defaultUser = defaultUser.ifBlank { "user" },
             createdAtMs = System.currentTimeMillis(),
             rootfsPath = rootfs.absolutePath,
-            diskFilePath = diskFile.absolutePath
+            diskFilePath = diskFile.absolutePath,
+            attachedImagePath = attachedImagePath?.takeIf { it.isNotBlank() }
         )
         val next = listOf(vm) + _vms.value
         saveVms(next)
@@ -111,6 +114,18 @@ class InAppVmStore(context: Context) {
         saveVms(next)
         _vms.value = next
     }
+
+    fun attachImage(vmId: String, imagePath: String?) {
+        val next = _vms.value.map {
+            if (it.id == vmId) it.copy(attachedImagePath = imagePath?.takeIf { p -> p.isNotBlank() }) else it
+        }
+        saveVms(next)
+        _vms.value = next
+    }
+
+    fun vmSizeBytes(vmId: String): Long = folderSize(File(baseDir, vmId))
+
+    fun totalStorageBytes(): Long = folderSize(baseDir)
 
     fun stopAll() {
         val next = _vms.value.map { if (it.status == "RUNNING") it.copy(status = "STOPPED") else it }
@@ -158,6 +173,29 @@ class InAppVmStore(context: Context) {
                 } else line
             }.joinToString("\n")
             groupFile.writeText(updated.trimEnd() + "\n")
+        }
+    }
+
+    /** Removes a provisioned guest OS user entry (except root) from this specific In-App VM's passwd/group files. */
+    fun removeUser(vmId: String, username: String, role: MoonVmAccountRole) {
+        if (role == MoonVmAccountRole.ROOT) return
+        val rootfs = rootfsDir(vmId)
+        val etcDir = File(rootfs, "etc")
+        val passwdFile = File(etcDir, "passwd")
+        if (passwdFile.exists()) {
+            val filtered = passwdFile.readLines().filterNot { it.startsWith("$username:") }
+            passwdFile.writeText(filtered.joinToString("\n").trimEnd() + "\n")
+        }
+        val groupFile = File(etcDir, "group")
+        if (groupFile.exists()) {
+            val updated = groupFile.readLines().map { line ->
+                if (line.startsWith("sudo:")) {
+                    val members = line.substringAfterLast(':')
+                        .split(',').map { it.trim() }.filter { it.isNotEmpty() && it != username }
+                    line.substringBeforeLast(':') + ":" + members.joinToString(",")
+                } else line
+            }
+            groupFile.writeText(updated.joinToString("\n").trimEnd() + "\n")
         }
     }
 
@@ -234,7 +272,8 @@ class InAppVmStore(context: Context) {
                     defaultUser = o.optString("defaultUser", "user"),
                     createdAtMs = o.optLong("createdAtMs", System.currentTimeMillis()),
                     rootfsPath = o.optString("rootfsPath"),
-                    diskFilePath = o.optString("diskFilePath")
+                    diskFilePath = o.optString("diskFilePath"),
+                    attachedImagePath = o.optString("attachedImagePath").takeIf { it.isNotBlank() }
                 )
             }
         }.getOrDefault(emptyList())
@@ -258,6 +297,7 @@ class InAppVmStore(context: Context) {
                     .put("createdAtMs", vm.createdAtMs)
                     .put("rootfsPath", vm.rootfsPath)
                     .put("diskFilePath", vm.diskFilePath)
+                    .put("attachedImagePath", vm.attachedImagePath ?: "")
             )
         }
         indexFile.writeText(arr.toString(2))

@@ -206,8 +206,6 @@ fun SettingsScreen(
     val prefsState by viewModel.prefsState.collectAsStateWithLifecycle()
     val localServerStatus by viewModel.localServerStatus.collectAsStateWithLifecycle()
     val hostsState by viewModel.hostsState.collectAsStateWithLifecycle()
-    val localAccounts by viewModel.localAccounts.collectAsStateWithLifecycle()
-    val activeLocalAccountId by viewModel.activeLocalAccountId.collectAsStateWithLifecycle()
     val backgroundEnabled by viewModel.backgroundEnabled.collectAsStateWithLifecycle()
     val audioState by viewModel.audioState.collectAsStateWithLifecycle()
     val currentPrefs = (prefsState as? UiState.Success)?.data ?: WorkspacePrefs()
@@ -221,10 +219,8 @@ fun SettingsScreen(
     var localApiToken by remember { mutableStateOf(viewModel.localApi.apiToken) }
     var scriptIdx by remember { mutableIntStateOf(0) }
 
-    var showCreateAccountDialog by remember { mutableStateOf(false) }
     var showAppSignInDialog by remember { mutableStateOf(false) }
     var showDeleteAccountDialog by remember { mutableStateOf(false) }
-    var pendingDeleteLocal by remember { mutableStateOf<LocalAccount?>(null) }
     var showKillAllDialog by remember { mutableStateOf(false) }
 
     val notifPermLauncher = rememberLauncherForActivityResult(
@@ -287,41 +283,13 @@ fun SettingsScreen(
 
         // VM Guest Accounts (root / administrator / user inside Virtual Machines — NOT app login)
         GlassCard(modifier = Modifier.fillMaxWidth()) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("VM Guest Accounts", style = MaterialTheme.typography.titleMedium)
-                    Text(
-                        "Create guest OS accounts (root / administrator / user) for Virtual Machines — not app login.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = TextSecondary
-                    )
-                }
-                Button(
-                    onClick = { showCreateAccountDialog = true },
-                    colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue),
-                    modifier = Modifier.height(48.dp).testTag("settings_create_account_button")
-                ) {
-                    Icon(Icons.Outlined.PersonAdd, null, Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Add VM User")
-                }
-            }
-            if (localAccounts.isNotEmpty()) {
-                Spacer(Modifier.height(8.dp))
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    localAccounts.forEach { acc ->
-                        LocalAccountRow(
-                            account = acc,
-                            isActive = acc.id == activeLocalAccountId,
-                            onSelect = { viewModel.selectLocalAccount(acc.id) },
-                            onDelete = { pendingDeleteLocal = acc }
-                        )
-                    }
-                }
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("Per-VM Accounts", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "root, administrator, and user accounts are created separately inside each VM card under the VMs tab -> Users.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondary
+                )
             }
         }
 
@@ -518,12 +486,7 @@ fun SettingsScreen(
         Spacer(Modifier.height(20.dp))
     }
 
-    if (showCreateAccountDialog) {
-        CreateAccountDialog(
-            onDismiss = { showCreateAccountDialog = false },
-            onCreate = { u, e, p, r -> viewModel.createLocalAccount(u, e, p, r) }
-        )
-    }
+    // Per-VM accounts are now managed inside each VM card.
 
     if (showAppSignInDialog) {
         AppEmailAuthDialog(
@@ -535,23 +498,7 @@ fun SettingsScreen(
         )
     }
 
-    pendingDeleteLocal?.let { acc ->
-        AlertDialog(
-            onDismissRequest = { pendingDeleteLocal = null },
-            title = { Text("Delete Account '${acc.username}'?") },
-            text = { Text("Removes this ${acc.role.label} account from MoonVM local storage.") },
-            confirmButton = {
-                Button(
-                    onClick = { viewModel.deleteLocalAccount(acc.id); pendingDeleteLocal = null },
-                    colors = ButtonDefaults.buttonColors(containerColor = StatusError),
-                    modifier = Modifier.height(48.dp)
-                ) { Text("Delete") }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingDeleteLocal = null }, modifier = Modifier.height(48.dp)) { Text("Cancel") }
-            }
-        )
-    }
+    // Per-VM accounts are deleted inside each VM card.
 
     if (showDeleteAccountDialog) {
         AlertDialog(

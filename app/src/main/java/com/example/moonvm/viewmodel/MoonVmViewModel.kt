@@ -30,6 +30,9 @@ import com.example.moonvm.localapi.OsCatalogEntry
 import com.example.moonvm.localapi.RemoteApiFile
 import com.example.moonvm.localapi.TermuxBridge
 import com.example.moonvm.localapi.TermuxEnvStatus
+import com.example.moonvm.localvm.InAppDownloadState
+import com.example.moonvm.localvm.InAppImageFile
+import com.example.moonvm.localvm.InAppImageStore
 import com.example.moonvm.localvm.InAppVm
 import com.example.moonvm.localvm.InAppVmStore
 import com.example.moonvm.service.MoonVmKeepAliveService
@@ -95,6 +98,8 @@ class MoonVmViewModel(
     val audioPlayer = VmAudioPlayer()
     val accountManager = LocalAccountManager(appContext)
     val inAppVmStore = InAppVmStore(appContext)
+    val inAppImageStore = InAppImageStore(appContext)
+    private var inAppDownloadJob: Job? = null
     val automationEngine = AutomationEngine()
     val errorManager = ErrorManager()
     val autoSetupRunner = TermuxAutoSetupRunner(appContext, sshManager)
@@ -134,6 +139,8 @@ class MoonVmViewModel(
     val localAccounts: StateFlow<List<LocalAccount>> = accountManager.accounts
     val activeLocalAccountId: StateFlow<String?> = accountManager.activeAccountId
     val inAppVms: StateFlow<List<InAppVm>> = inAppVmStore.vms
+    val inAppImages: StateFlow<List<InAppImageFile>> = inAppImageStore.images
+    val inAppDownloadState: StateFlow<InAppDownloadState> = inAppImageStore.downloadState
 
     private val _backgroundEnabled = MutableStateFlow(localPrefs.getBoolean("bg_service_enabled", false))
     val backgroundEnabled: StateFlow<Boolean> = _backgroundEnabled.asStateFlow()
@@ -488,6 +495,7 @@ class MoonVmViewModel(
     fun deleteVm(vmId: String) {
         viewModelScope.launch {
             repository.deleteVm(vmId).onSuccess {
+                accountManager.deleteAccountsForVm(vmId)
                 addLog(LogCategory.QEMU, LogLevel.INFO, "Removed VM config $vmId")
                 notify("VM configuration deleted")
             }.onFailure { notify("Delete failed: ${it.message}") }
@@ -1845,7 +1853,66 @@ class MoonVmViewModel(
         }
     }
 
-    // --- In-App Local VMs (No Termux Required) ---
+    // --- In-App Self-Hosted VMs & App-Private Image Storage (No Termux Required) ---
+    fun downloadImageToAppStorage(url: String, filename: String? = null) {
+        inAppDownloadJob?.cancel()
+        inAppDownloadJob = viewModelScope.launch {
+            notify("Downloading image to app storage...")
+            inAppImageStore.downloadFromHttps(url, filename)
+                .onSuccess { img ->
+                    addLog(LogCategory.SETUP, LogLevel.INFO, "Saved ${img.name} (${img.sizeBytes} bytes) inside app storage")
+                    notify("Saved '${img.name}' inside MoonVM app storage")
+                }
+                .onFailure { err ->
+                    if (err !is kotlinx.coroutines.CancellationException) {
+                        addLog(LogCategory.SETUP, LogLevel.ERROR, "App image download failed: ${err.message}")
+                        notify("Download failed: ${err.message}")
+                    }
+                }
+        }
+    }
+
+    fun importImageUriToAppStorage(uri: Uri) {
+        inAppDownloadJob?.cancel()
+        inAppDownloadJob = viewModelScope.launch {
+            notify("Importing image into app storage...")
+            inAppImageStore.importFromUri(uri)
+                .onSuccess { img ->
+                    addLog(LogCategory.FILES, LogLevel.INFO, "Imported ${img.name} (${img.sizeBytes} bytes) into app storage")
+                    notify("Imported '${img.name}' into MoonVM app storage")
+                }
+                .onFailure { err ->
+                    if (err !is kotlinx.coroutines.CancellationException) {
+                        notify("Import failed: ${err.message}")
+                    }
+                }
+        }
+    }
+
+    fun cancelInAppImageDownload() {
+        inAppDownloadJob?.cancel()
+        inAppImageStore.cancelDownload()
+        notify("Download cancelled")
+    }
+
+    fun deleteInAppImage(name: String) {
+        val ok = inAppImageStore.deleteImage(name)
+        if (ok) {
+            // Detach from any In-App VM referencing the deleted image
+            inAppVmStore.vms.value.filter { it.attachedImagePath?.endsWith("/$name") == true }.forEach { vm ->
+                inAppVmStore.attachImage(vm.id, null)
+            }
+            notify("Deleted '$name' from app storage")
+        } else {
+            notify("Could not delete '$name'")
+        }
+    }
+
+    fun attachImageToInAppVm(vmId: String, imagePath: String?) {
+        inAppVmStore.attachImage(vmId, imagePath)
+        notify(if (imagePath.isNullOrBlank()) "Detached image from VM" else "Attached '${imagePath.substringAfterLast('/')}'")
+    }
+
     fun createInAppVm(
         name: String,
         osPreset: String,
@@ -1853,23 +1920,34 @@ class MoonVmViewModel(
         cpuCores: Int,
         ramMb: Int,
         diskGb: Int,
-        audio: Boolean
+        audio: Boolean,
+        attachedImagePath: String? = null
     ): InAppVm {
-        val defaultUser = accountManager.activeAccount()?.username ?: "user"
-        val vm = inAppVmStore.createVm(name, osPreset, arch, cpuCores, ramMb, diskGb, audio, defaultUser)
-        addLog(LogCategory.QEMU, LogLevel.INFO, "Created In-App VM '${vm.name}' (No Termux, stored in app storage)")
-        notify("Created In-App VM '${vm.name}' (No Termux)")
+        val vm = inAppVmStore.createVm(
+            name = name,
+            osPreset = osPreset,
+            architecture = arch,
+            cpuCores = cpuCores,
+            ramMb = ramMb,
+            diskGb = diskGb,
+            audioEnabled = audio,
+            defaultUser = "user",
+            attachedImagePath = attachedImagePath
+        )
+        addLog(LogCategory.QEMU, LogLevel.INFO, "Created self-hosted In-App VM '${vm.name}' (stored inside app)")
+        notify("Created VM '${vm.name}' inside app storage")
         return vm
     }
 
     fun setInAppVmStatus(vmId: String, running: Boolean) {
         inAppVmStore.setStatus(vmId, if (running) "RUNNING" else "STOPPED")
-        notify(if (running) "In-App VM booted" else "In-App VM stopped")
+        notify(if (running) "VM started" else "VM stopped")
     }
 
     fun deleteInAppVm(vmId: String) {
         inAppVmStore.deleteVm(vmId)
-        notify("In-App VM deleted")
+        accountManager.deleteAccountsForVm(vmId)
+        notify("VM and its users deleted")
     }
 
     fun createInAppSnapshot(vmId: String, snapName: String) {
@@ -1878,44 +1956,42 @@ class MoonVmViewModel(
             .onFailure { notify("Snapshot failed: ${it.message}") }
     }
 
-    // --- VM Guest Accounts (root / administrator / user inside Virtual Machines) ---
+    // --- Per-VM Accounts (root / administrator / user strictly isolated per VM) ---
     fun createLocalAccount(
         username: String,
         email: String,
         password: String,
         role: MoonVmAccountRole,
-        targetInAppVmId: String? = null
+        targetVmId: String
     ): Result<LocalAccount> {
-        val res = accountManager.createAccount(username, email, password, role)
+        val res = accountManager.createAccount(username, email, password, role, vmId = targetVmId)
         res.onSuccess { acc ->
-            if (!targetInAppVmId.isNullOrBlank()) {
-                runCatching { inAppVmStore.provisionUser(targetInAppVmId, acc.username, acc.role) }
-            } else {
-                // Also seed into existing In-App VMs so users can immediately `su <username>` in console
-                inAppVmStore.vms.value.forEach { vm ->
-                    runCatching { inAppVmStore.provisionUser(vm.id, acc.username, acc.role) }
-                }
+            if (inAppVmStore.vms.value.any { it.id == targetVmId }) {
+                runCatching { inAppVmStore.provisionUser(targetVmId, acc.username, acc.role) }
             }
-            addLog(LogCategory.SYSTEM, LogLevel.INFO, "Created VM guest account '${acc.username}' (role=${acc.role.cliName})")
-            notify("Created VM ${acc.role.label} account '${acc.username}'")
+            addLog(LogCategory.SYSTEM, LogLevel.INFO, "Created VM user '${acc.username}' (${acc.role.cliName}) for VM=$targetVmId")
+            notify("Created ${acc.role.label} '${acc.username}' for this VM")
         }
         return res
     }
 
     fun provisionAccountToInAppVm(vmId: String, account: LocalAccount) {
         runCatching { inAppVmStore.provisionUser(vmId, account.username, account.role) }
-            .onSuccess { notify("Added '${account.username}' (${account.role.cliName}) to In-App VM") }
+            .onSuccess { notify("Added '${account.username}' (${account.role.cliName}) to VM") }
             .onFailure { notify("Failed to add VM user: ${it.message}") }
     }
 
     fun selectLocalAccount(id: String) {
         accountManager.setActiveAccount(id)
-        notify("Active VM account switched")
     }
 
     fun deleteLocalAccount(id: String) {
+        val target = accountManager.accounts.value.firstOrNull { it.id == id }
         accountManager.deleteAccount(id)
-        notify("Deleted VM guest account")
+        if (target != null && inAppVmStore.vms.value.any { it.id == target.vmId }) {
+            runCatching { inAppVmStore.removeUser(target.vmId, target.username, target.role) }
+        }
+        notify("Deleted VM user")
     }
 
     // --- Direct Mirror Browser & Arbitrary Path Upload/Download ---

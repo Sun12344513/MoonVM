@@ -24,7 +24,8 @@ data class LocalAccount(
     val passwordHash: String,
     val passwordSalt: String,
     val verified: Boolean = true,
-    val createdAtMs: Long = System.currentTimeMillis()
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val vmId: String = ""
 ) {
     fun buildGuestProvisionCommand(passwordPlaceholder: String = "<YOUR_PASSWORD>"): String = when (role) {
         MoonVmAccountRole.ROOT ->
@@ -106,14 +107,19 @@ class LocalAccountManager(context: Context) {
         return list.firstOrNull { it.id == activeId } ?: list.firstOrNull()
     }
 
+    fun accountsForVm(vmId: String): List<LocalAccount> =
+        _accounts.value.filter { it.vmId == vmId }
+
     fun createAccount(
         username: String,
         email: String,
         password: String,
-        role: MoonVmAccountRole
+        role: MoonVmAccountRole,
+        vmId: String = ""
     ): Result<LocalAccount> {
         val cleanUser = username.trim()
         val cleanEmail = email.trim()
+        val cleanVmId = vmId.trim()
         val userCheck = AccountValidator.validateUsername(cleanUser)
         if (!userCheck.valid) return Result.failure(IllegalArgumentException(userCheck.error ?: "Invalid username"))
         val emailErr = AccountValidator.validateEmail(cleanEmail)
@@ -121,11 +127,12 @@ class LocalAccountManager(context: Context) {
         if (password.length < 6) {
             return Result.failure(IllegalArgumentException("Password must be at least 6 characters"))
         }
-        if (_accounts.value.any { it.username.equals(cleanUser, ignoreCase = true) }) {
-            return Result.failure(IllegalArgumentException("Username '$cleanUser' already exists"))
+        val sameVm = _accounts.value.filter { it.vmId == cleanVmId }
+        if (sameVm.any { it.username.equals(cleanUser, ignoreCase = true) }) {
+            return Result.failure(IllegalArgumentException("Username '$cleanUser' already exists in this VM"))
         }
-        if (_accounts.value.any { it.email.equals(cleanEmail, ignoreCase = true) }) {
-            return Result.failure(IllegalArgumentException("Email '$cleanEmail' is already registered"))
+        if (sameVm.any { it.email.equals(cleanEmail, ignoreCase = true) }) {
+            return Result.failure(IllegalArgumentException("Email '$cleanEmail' is already registered in this VM"))
         }
 
         val saltBytes = ByteArray(16).also { rng.nextBytes(it) }
@@ -139,7 +146,8 @@ class LocalAccountManager(context: Context) {
             passwordHash = hash,
             passwordSalt = salt,
             verified = true,
-            createdAtMs = System.currentTimeMillis()
+            createdAtMs = System.currentTimeMillis(),
+            vmId = cleanVmId
         )
         val next = _accounts.value + account
         saveAccounts(next)
@@ -167,6 +175,15 @@ class LocalAccountManager(context: Context) {
         saveAccounts(next)
         _accounts.value = next
         if (_activeAccountId.value == accountId) {
+            setActiveAccount(next.firstOrNull()?.id)
+        }
+    }
+
+    fun deleteAccountsForVm(vmId: String) {
+        val next = _accounts.value.filterNot { it.vmId == vmId }
+        saveAccounts(next)
+        _accounts.value = next
+        if (_activeAccountId.value != null && next.none { it.id == _activeAccountId.value }) {
             setActiveAccount(next.firstOrNull()?.id)
         }
     }
@@ -200,7 +217,8 @@ class LocalAccountManager(context: Context) {
                     passwordHash = o.optString("passwordHash"),
                     passwordSalt = o.optString("passwordSalt"),
                     verified = o.optBoolean("verified", true),
-                    createdAtMs = o.optLong("createdAtMs", System.currentTimeMillis())
+                    createdAtMs = o.optLong("createdAtMs", System.currentTimeMillis()),
+                    vmId = o.optString("vmId", "")
                 )
             }
         }.getOrDefault(emptyList())
@@ -219,6 +237,7 @@ class LocalAccountManager(context: Context) {
                     .put("passwordSalt", acc.passwordSalt)
                     .put("verified", acc.verified)
                     .put("createdAtMs", acc.createdAtMs)
+                    .put("vmId", acc.vmId)
             )
         }
         prefs.edit().putString(KEY_ACCOUNTS, arr.toString()).apply()

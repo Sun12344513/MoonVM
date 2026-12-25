@@ -52,6 +52,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.example.moonvm.auth.LocalAccount
 import com.example.moonvm.localvm.InAppConsoleEngine
+import com.example.moonvm.localvm.InAppImageFile
 import com.example.moonvm.localvm.InAppVm
 import com.example.ui.theme.ElectricBlue
 import com.example.ui.theme.GlassBorder
@@ -65,9 +66,9 @@ import java.io.File
 
 @Composable
 fun CreateInAppVmDialog(
-    defaultUser: String,
+    storedImages: List<InAppImageFile> = emptyList(),
     onDismiss: () -> Unit,
-    onCreate: (name: String, osPreset: String, arch: String, cpuCores: Int, ramMb: Int, diskGb: Int, audio: Boolean) -> Unit
+    onCreate: (name: String, osPreset: String, arch: String, cpuCores: Int, ramMb: Int, diskGb: Int, audio: Boolean, attachedImagePath: String?) -> Unit
 ) {
     var name by remember { mutableStateOf("Debian-Local") }
     var osPreset by remember { mutableStateOf("Debian 12 (In-App)") }
@@ -76,6 +77,7 @@ fun CreateInAppVmDialog(
     var ram by remember { mutableStateOf("1024") }
     var disk by remember { mutableStateOf("8") }
     var audio by remember { mutableStateOf(true) }
+    var selectedImagePath by remember { mutableStateOf<String?>(null) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -86,7 +88,7 @@ fun CreateInAppVmDialog(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
-                    "Stored directly inside MoonVM app storage with its own persistent filesystem, snapshots, and interactive shell — no Termux required. (Default user: $defaultUser)",
+                    "Stored inside MoonVM app storage (filesDir). Uninstalling the app or clearing app data deletes this VM and its files.",
                     style = MaterialTheme.typography.bodySmall,
                     color = TextSecondary
                 )
@@ -114,6 +116,26 @@ fun CreateInAppVmDialog(
                     Text("Enable VM Audio", style = MaterialTheme.typography.bodySmall)
                     Switch(checked = audio, onCheckedChange = { audio = it })
                 }
+                if (storedImages.isNotEmpty()) {
+                    Text("Attach App-Stored ISO / IMG (optional)", style = MaterialTheme.typography.labelSmall, color = LuminousCyan)
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        FilterChip(
+                            selected = selectedImagePath == null,
+                            onClick = { selectedImagePath = null },
+                            label = { Text("None") }
+                        )
+                        storedImages.forEach { img ->
+                            FilterChip(
+                                selected = selectedImagePath == img.path,
+                                onClick = { selectedImagePath = img.path },
+                                label = { Text(img.name.take(22)) }
+                            )
+                        }
+                    }
+                }
             }
         },
         confirmButton = {
@@ -129,7 +151,8 @@ fun CreateInAppVmDialog(
                         (cpu.toIntOrNull() ?: 2).coerceIn(1, 16),
                         (ram.toIntOrNull() ?: 1024).coerceIn(128, 16384),
                         (disk.toIntOrNull() ?: 8).coerceIn(1, 256),
-                        audio
+                        audio,
+                        selectedImagePath
                     )
                     onDismiss()
                 }

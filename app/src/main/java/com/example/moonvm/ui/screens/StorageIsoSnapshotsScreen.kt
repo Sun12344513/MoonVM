@@ -82,8 +82,12 @@ import com.example.ui.theme.TextSecondary
 fun StorageScreen(viewModel: MoonVmViewModel) {
     val disksState by viewModel.disksState.collectAsStateWithLifecycle()
     val hostsState by viewModel.hostsState.collectAsStateWithLifecycle()
+    val inAppImages by viewModel.inAppImages.collectAsStateWithLifecycle()
+    val inAppVms by viewModel.inAppVms.collectAsStateWithLifecycle()
     val hosts = (hostsState as? UiState.Success)?.data ?: emptyList()
     val disks = (disksState as? UiState.Success)?.data ?: emptyList()
+    val appVmBytes = remember(inAppVms) { viewModel.inAppVmStore.totalStorageBytes() }
+    val appImageBytes = remember(inAppImages) { inAppImages.sumOf { it.sizeBytes } }
 
     var showCreate by remember { mutableStateOf(false) }
     var inspectOutput by remember { mutableStateOf<Pair<String, String>?>(null) }
@@ -106,6 +110,47 @@ fun StorageScreen(viewModel: MoonVmViewModel) {
                     }
                 }
             )
+        }
+        item {
+            GlassCard(modifier = Modifier.fillMaxWidth(), borderColor = LuminousCyan.copy(alpha = 0.35f)) {
+                Text("App-Private Storage (No Termux)", style = MaterialTheme.typography.titleMedium, color = LuminousCyan)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "In-App VMs: ${inAppVms.size} (${DeviceTelemetry.formatBytes(appVmBytes)}) • Stored Images: ${inAppImages.size} (${DeviceTelemetry.formatBytes(appImageBytes)})",
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
+                    color = StatusRunning
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "All ISO, IMG, QCOW2 files, VM disks, and snapshots here live inside MoonVM private storage. Uninstalling MoonVM or clearing app data deletes them automatically.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondary
+                )
+                if (inAppImages.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        inAppImages.forEach { img ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(img.name, style = MaterialTheme.typography.bodySmall)
+                                    Text(
+                                        "${img.extension.uppercase()} • ${DeviceTelemetry.formatBytes(img.sizeBytes)}",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
+                                        color = TextMuted
+                                    )
+                                }
+                                IconButton(onClick = { viewModel.deleteInAppImage(img.name) }) {
+                                    Icon(Icons.Outlined.DeleteOutline, contentDescription = "Delete ${img.name}", tint = StatusError)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         if (disks.isEmpty()) {
             item {

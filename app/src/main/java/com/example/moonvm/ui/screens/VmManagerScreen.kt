@@ -107,6 +107,7 @@ fun VmManagerScreen(
     val hostsState by viewModel.hostsState.collectAsStateWithLifecycle()
     val localVms by viewModel.localVms.collectAsStateWithLifecycle()
     val inAppVms by viewModel.inAppVms.collectAsStateWithLifecycle()
+    val inAppImages by viewModel.inAppImages.collectAsStateWithLifecycle()
     val localAccounts by viewModel.localAccounts.collectAsStateWithLifecycle()
     val activeLocalAccountId by viewModel.activeLocalAccountId.collectAsStateWithLifecycle()
     val searchQuery by viewModel.globalSearch.collectAsStateWithLifecycle()
@@ -126,8 +127,8 @@ fun VmManagerScreen(
     var editingVm by remember { mutableStateOf<VmConfig?>(null) }
     var showCreateDialog by remember { mutableStateOf(false) }
     var showCreateInAppDialog by remember { mutableStateOf(false) }
-    var showCreateVmAccountDialog by remember { mutableStateOf(false) }
-    var targetInAppVmIdForAccount by remember { mutableStateOf<String?>(null) }
+    var managingUsersVm by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var createUserForVmId by remember { mutableStateOf<String?>(null) }
     var pendingDeleteVmAccount by remember { mutableStateOf<LocalAccount?>(null) }
     var consoleInAppVm by remember { mutableStateOf<InAppVm?>(null) }
     var confirmDeleteInAppVm by remember { mutableStateOf<InAppVm?>(null) }
@@ -161,86 +162,26 @@ fun VmManagerScreen(
                 Spacer(Modifier.height(12.dp))
                 SectionHeader(
                     title = "Virtual Machines",
-                    subtitle = "Termux QEMU, Synced Hosts, In-App VMs & VM Guest Users"
+                    subtitle = "Self-hosted In-App VMs (no Termux), plus optional Termux & remote hosts"
                 )
                 Spacer(Modifier.height(8.dp))
                 Row(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    OutlinedButton(
-                        onClick = {
-                            targetInAppVmIdForAccount = null
-                            showCreateVmAccountDialog = true
-                        },
-                        modifier = Modifier.height(48.dp).testTag("vm_create_user_button")
-                    ) {
-                        Icon(Icons.Outlined.PersonAdd, null, Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("VM User")
-                    }
-                    OutlinedButton(
+                    Button(
                         onClick = { showCreateInAppDialog = true },
+                        colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue),
                         modifier = Modifier.height(48.dp).testTag("new_inapp_vm_button")
-                    ) { Text("In-App VM") }
+                    ) {
+                        Icon(Icons.Outlined.Add, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("New In-App VM")
+                    }
                     OutlinedButton(
                         onClick = onOpenAutoSetup,
                         modifier = Modifier.height(48.dp)
-                    ) { Text("Auto Setup") }
-                }
-            }
-
-            if (localAccounts.isNotEmpty()) {
-                item {
-                    GlassCard(modifier = Modifier.fillMaxWidth()) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("VM Guest Accounts (${localAccounts.size})", style = MaterialTheme.typography.titleSmall, color = LuminousCyan)
-                                Text(
-                                    "Guest OS users (root / administrator / user) for your VMs — tap Copy to get the Linux useradd command.",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = TextMuted
-                                )
-                            }
-                            IconButton(onClick = {
-                                targetInAppVmIdForAccount = null
-                                showCreateVmAccountDialog = true
-                            }) {
-                                Icon(Icons.Outlined.PersonAdd, "Add VM User", tint = LuminousCyan)
-                            }
-                        }
-                        Spacer(Modifier.height(6.dp))
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            localAccounts.forEach { acc ->
-                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    LocalAccountRow(
-                                        account = acc,
-                                        isActive = acc.id == activeLocalAccountId,
-                                        onSelect = { viewModel.selectLocalAccount(acc.id) },
-                                        onDelete = { pendingDeleteVmAccount = acc }
-                                    )
-                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        OutlinedButton(
-                                            onClick = {
-                                                val cmd = acc.buildGuestProvisionCommand()
-                                                copyToClipboard(context, "VM useradd (${acc.username})", cmd)
-                                                viewModel.notify("Copied Linux command for '${acc.username}' (${acc.role.cliName})")
-                                            },
-                                            modifier = Modifier.height(48.dp)
-                                        ) {
-                                            Icon(Icons.Outlined.ContentCopy, null, Modifier.size(16.dp))
-                                            Spacer(Modifier.width(4.dp))
-                                            Text("Copy ${acc.role.cliName} cmd")
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    ) { Text("Termux Setup") }
                 }
             }
 
@@ -255,6 +196,7 @@ fun VmManagerScreen(
                 items(filteredInAppVms, key = { "inapp_${it.id}" }) { ivm ->
                     val isRunning = ivm.status == "RUNNING"
                     val statusEnum = if (isRunning) VmStatus.RUNNING else VmStatus.STOPPED
+                    val vmUserCount = localAccounts.count { it.vmId == ivm.id }
                     GlassCard(modifier = Modifier.fillMaxWidth(), borderColor = StatusRunning.copy(alpha = 0.35f)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -264,7 +206,7 @@ fun VmManagerScreen(
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(ivm.name, style = MaterialTheme.typography.titleMedium)
                                 Text(
-                                    "${ivm.osPreset} • ${ivm.architecture} • Stored in app (No Termux)",
+                                    "${ivm.osPreset} • ${ivm.architecture} • App Storage (No Termux)",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = TextSecondary
                                 )
@@ -273,10 +215,18 @@ fun VmManagerScreen(
                         }
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            "${ivm.cpuCores} vCPU | ${ivm.ramMb} MB RAM | ${ivm.diskGb} GB | Audio ${if (ivm.audioEnabled) "ON" else "OFF"} | User: ${ivm.defaultUser}",
+                            "${ivm.cpuCores} vCPU | ${ivm.ramMb} MB RAM | ${ivm.diskGb} GB | Audio ${if (ivm.audioEnabled) "ON" else "OFF"} | Users: $vmUserCount",
                             style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
                             color = LuminousCyan
                         )
+                        if (!ivm.attachedImagePath.isNullOrBlank()) {
+                            Text(
+                                "Image: ${ivm.attachedImagePath.substringAfterLast('/')}",
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
+                                color = TextMuted,
+                                maxLines = 1
+                            )
+                        }
                         Spacer(Modifier.height(10.dp))
                         Row(
                             modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -303,15 +253,12 @@ fun VmManagerScreen(
                                 Text("Console", color = LuminousCyan)
                             }
                             OutlinedButton(
-                                onClick = {
-                                    targetInAppVmIdForAccount = ivm.id
-                                    showCreateVmAccountDialog = true
-                                },
-                                modifier = Modifier.height(48.dp)
+                                onClick = { managingUsersVm = ivm.id to ivm.name },
+                                modifier = Modifier.height(48.dp).testTag("inapp_vm_users_${ivm.id}")
                             ) {
                                 Icon(Icons.Outlined.PersonAdd, null, Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
-                                Text("Add User")
+                                Text("Users ($vmUserCount)")
                             }
                             OutlinedButton(
                                 onClick = {
@@ -475,6 +422,14 @@ fun VmManagerScreen(
                                 Text("SSH Terminal", color = ElectricBlue)
                             }
                             OutlinedButton(
+                                onClick = { managingUsersVm = lvm.id to lvm.name },
+                                modifier = Modifier.height(48.dp).testTag("local_vm_users_${lvm.id}")
+                            ) {
+                                Icon(Icons.Outlined.PersonAdd, null, Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Users (${localAccounts.count { it.vmId == lvm.id }})")
+                            }
+                            OutlinedButton(
                                 onClick = { settingsLocalVm = lvm },
                                 modifier = Modifier.height(48.dp).testTag("local_vm_settings_${lvm.id}")
                             ) {
@@ -617,6 +572,14 @@ fun VmManagerScreen(
                                 Icon(Icons.Outlined.DesktopWindows, null, tint = LuminousCyan, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
                                 Text("Desktop", color = LuminousCyan)
+                            }
+                            OutlinedButton(
+                                onClick = { managingUsersVm = vm.id to vm.name },
+                                modifier = Modifier.height(48.dp).testTag("synced_vm_users_${vm.id}")
+                            ) {
+                                Icon(Icons.Outlined.PersonAdd, null, Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Users (${localAccounts.count { it.vmId == vm.id }})")
                             }
                             OutlinedButton(onClick = { onOpenDetails(vm) }, modifier = Modifier.height(48.dp)) {
                                 Text("Details")
@@ -870,12 +833,11 @@ fun VmManagerScreen(
     }
 
     if (showCreateInAppDialog) {
-        val defaultUser = localAccounts.firstOrNull { it.id == activeLocalAccountId }?.username ?: "user"
         CreateInAppVmDialog(
-            defaultUser = defaultUser,
+            storedImages = inAppImages,
             onDismiss = { showCreateInAppDialog = false },
-            onCreate = { n, os, a, cpu, ram, disk, audio ->
-                viewModel.createInAppVm(n, os, a, cpu, ram, disk, audio)
+            onCreate = { n, os, a, cpu, ram, disk, audio, imagePath ->
+                viewModel.createInAppVm(n, os, a, cpu, ram, disk, audio, imagePath)
             }
         )
     }
@@ -884,7 +846,7 @@ fun VmManagerScreen(
         InAppVmConsoleDialog(
             vm = ivm,
             rootDir = viewModel.inAppVmStore.rootfsDir(ivm.id),
-            accounts = localAccounts,
+            accounts = localAccounts.filter { it.vmId == ivm.id },
             onDismiss = { consoleInAppVm = null }
         )
     }
@@ -892,8 +854,8 @@ fun VmManagerScreen(
     confirmDeleteInAppVm?.let { ivm ->
         AlertDialog(
             onDismissRequest = { confirmDeleteInAppVm = null },
-            title = { Text("Delete In-App VM '${ivm.name}'?") },
-            text = { Text("Removes this VM, its rootfs files, and all snapshots stored inside MoonVM app storage.") },
+            title = { Text("Delete VM '${ivm.name}'?") },
+            text = { Text("Removes this VM, its files, its users, and all snapshots stored inside MoonVM app storage.") },
             confirmButton = {
                 Button(
                     onClick = { viewModel.deleteInAppVm(ivm.id); confirmDeleteInAppVm = null },
@@ -907,14 +869,75 @@ fun VmManagerScreen(
         )
     }
 
-    if (showCreateVmAccountDialog) {
-        CreateAccountDialog(
-            onDismiss = {
-                showCreateVmAccountDialog = false
-                targetInAppVmIdForAccount = null
+    managingUsersVm?.let { (vmId, vmName) ->
+        val vmUsers = localAccounts.filter { it.vmId == vmId }
+        AlertDialog(
+            onDismissRequest = { managingUsersVm = null },
+            title = { Text("Users for $vmName") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        "Accounts created here belong only to '$vmName' and are not shared with other VMs.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                    Button(
+                        onClick = { createUserForVmId = vmId },
+                        colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue),
+                        modifier = Modifier.fillMaxWidth().height(48.dp).testTag("vm_dialog_add_user")
+                    ) {
+                        Icon(Icons.Outlined.PersonAdd, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Add root / admin / user")
+                    }
+                    if (vmUsers.isEmpty()) {
+                        Text(
+                            "No custom users yet for this VM.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextMuted
+                        )
+                    } else {
+                        vmUsers.forEach { acc ->
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                LocalAccountRow(
+                                    account = acc,
+                                    isActive = acc.id == activeLocalAccountId,
+                                    onSelect = { viewModel.selectLocalAccount(acc.id) },
+                                    onDelete = { pendingDeleteVmAccount = acc }
+                                )
+                                OutlinedButton(
+                                    onClick = {
+                                        val cmd = acc.buildGuestProvisionCommand()
+                                        copyToClipboard(context, "VM useradd (${acc.username})", cmd)
+                                        viewModel.notify("Copied Linux command for '${acc.username}'")
+                                    },
+                                    modifier = Modifier.height(48.dp)
+                                ) {
+                                    Icon(Icons.Outlined.ContentCopy, null, Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Copy ${acc.role.cliName} cmd")
+                                }
+                            }
+                        }
+                    }
+                }
             },
+            confirmButton = {
+                TextButton(onClick = { managingUsersVm = null }, modifier = Modifier.height(48.dp)) {
+                    Text("Close")
+                }
+            }
+        )
+    }
+
+    createUserForVmId?.let { targetVmId ->
+        CreateAccountDialog(
+            onDismiss = { createUserForVmId = null },
             onCreate = { u, e, p, r ->
-                viewModel.createLocalAccount(u, e, p, r, targetInAppVmId = targetInAppVmIdForAccount)
+                viewModel.createLocalAccount(u, e, p, r, targetVmId = targetVmId)
             }
         )
     }
@@ -922,8 +945,8 @@ fun VmManagerScreen(
     pendingDeleteVmAccount?.let { acc ->
         AlertDialog(
             onDismissRequest = { pendingDeleteVmAccount = null },
-            title = { Text("Delete VM Account '${acc.username}'?") },
-            text = { Text("Removes this ${acc.role.label} VM guest account from MoonVM.") },
+            title = { Text("Delete user '${acc.username}'?") },
+            text = { Text("Removes this ${acc.role.label} account from its VM.") },
             confirmButton = {
                 Button(
                     onClick = { viewModel.deleteLocalAccount(acc.id); pendingDeleteVmAccount = null },

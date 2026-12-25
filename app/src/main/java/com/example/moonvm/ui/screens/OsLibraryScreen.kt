@@ -2,6 +2,8 @@ package com.example.moonvm.ui.screens
 
 import android.content.Intent
 import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -26,9 +28,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.ArrowUpward
 import androidx.compose.material.icons.outlined.CloudDownload
+import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Memory
+import androidx.compose.material.icons.outlined.UploadFile
 import androidx.compose.material.icons.outlined.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -136,6 +140,16 @@ fun OsLibraryScreen(
     val sysInfo by viewModel.localSystemInfo.collectAsStateWithLifecycle()
     val localTasks by viewModel.localTasks.collectAsStateWithLifecycle()
     val localTel by viewModel.localTelemetry.collectAsStateWithLifecycle()
+    val inAppImages by viewModel.inAppImages.collectAsStateWithLifecycle()
+    val inAppDl by viewModel.inAppDownloadState.collectAsStateWithLifecycle()
+
+    val importLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importImageUriToAppStorage(uri)
+        }
+    }
 
     val hostArch = sysInfo?.arch ?: localTel.arch
     var familyFilter by rememberSaveable { mutableStateOf("IMG") }
@@ -179,26 +193,85 @@ fun OsLibraryScreen(
             )
         }
 
-        if (!serverStatus.authorized) {
-            item {
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = StatusWarningContainer,
-                    border = BorderStroke(1.dp, StatusWarning.copy(alpha = 0.5f)),
-                    modifier = Modifier.fillMaxWidth()
+        item {
+            GlassCard(modifier = Modifier.fillMaxWidth(), borderColor = LuminousCyan.copy(alpha = 0.35f)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Icon(Icons.Outlined.WarningAmber, null, tint = StatusWarning)
-                            Text("Local Automation Server Offline", style = MaterialTheme.typography.titleSmall, color = StatusWarning)
-                        }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("App-Stored Images (No Termux)", style = MaterialTheme.typography.titleMedium, color = LuminousCyan)
                         Text(
-                            "Start & connect MoonVM's Termux Automation Server (127.0.0.1:7788) to automatically download ISOs and create local QCOW2 virtual machines.",
+                            "ISO, IMG & QCOW2 files saved inside MoonVM storage (${DeviceTelemetry.formatBytes(inAppImages.sumOf { it.sizeBytes })} used). Automatically deleted if you uninstall MoonVM or clear app data.",
                             style = MaterialTheme.typography.bodySmall,
                             color = TextSecondary
                         )
-                        OutlinedButton(onClick = { viewModel.setShowWizard(true) }, modifier = Modifier.height(48.dp)) {
-                            Text("Open Initialization")
+                    }
+                    OutlinedButton(
+                        onClick = { importLauncher.launch(arrayOf("*/*")) },
+                        modifier = Modifier.height(48.dp).testTag("import_app_image_button")
+                    ) {
+                        Icon(Icons.Outlined.UploadFile, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Import")
+                    }
+                }
+                if (inAppDl.active) {
+                    Spacer(Modifier.height(8.dp))
+                    Text("Saving ${inAppDl.filename} — ${inAppDl.progressPct}%", style = MaterialTheme.typography.labelSmall, color = LuminousCyan)
+                    LinearProgressIndicator(
+                        progress = { (inAppDl.progressPct / 100f).coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth().height(5.dp),
+                        color = LuminousCyan
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            if (inAppDl.totalBytes > 0) "${DeviceTelemetry.formatBytes(inAppDl.downloadedBytes)} / ${DeviceTelemetry.formatBytes(inAppDl.totalBytes)}"
+                            else DeviceTelemetry.formatBytes(inAppDl.downloadedBytes),
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
+                            color = TextMuted
+                        )
+                        TextButton(onClick = { viewModel.cancelInAppImageDownload() }, modifier = Modifier.height(48.dp)) {
+                            Text("Cancel", color = StatusError)
+                        }
+                    }
+                } else if (!inAppDl.error.isNullOrBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(inAppDl.error.orEmpty(), style = MaterialTheme.typography.bodySmall, color = StatusError)
+                }
+                if (inAppImages.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        inAppImages.forEach { img ->
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                                border = BorderStroke(1.dp, GlassBorder),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(img.name, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        Text(
+                                            "${img.extension.uppercase()} • ${DeviceTelemetry.formatBytes(img.sizeBytes)}",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFamily),
+                                            color = LuminousCyan
+                                        )
+                                    }
+                                    IconButton(onClick = { viewModel.deleteInAppImage(img.name) }) {
+                                        Icon(Icons.Outlined.DeleteOutline, contentDescription = "Delete ${img.name}", tint = StatusError)
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -467,21 +540,39 @@ fun OsLibraryScreen(
                 }
             },
             confirmButton = {
-                Button(
-                    enabled = isDiskImage || (vmName.isNotBlank() && (!entry.requiresUserSuppliedIso || customUrl.startsWith("https://"))),
-                    onClick = {
-                        viewModel.startOsAutoInstall(
-                            entry = entry,
-                            vmName = vmName,
-                            cpuCores = (cpuCores.toIntOrNull() ?: 2).coerceIn(1, 16),
-                            ramMb = reqRam.coerceIn(256, 16384),
-                            diskGb = (diskGb.toIntOrNull() ?: entry.minDiskGb).coerceIn(4, 256),
-                            customUrl = customUrl.takeIf { it.isNotBlank() }
-                        )
-                        selectedEntry = null
-                        onNavigate(if (isDesktop) "vms" else "automation")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (!entry.requiresUserSuppliedIso && !entry.officialIsoUrl.isNullOrBlank()) {
+                        OutlinedButton(
+                            onClick = {
+                                viewModel.downloadImageToAppStorage(entry.officialIsoUrl, entry.isoFilename)
+                                selectedEntry = null
+                            },
+                            modifier = Modifier.height(48.dp)
+                        ) { Text("Save in App") }
                     }
-                ) { Text(if (isDesktop) "Create VM" else if (isDiskImage) "Download ${entry.imageFormat.uppercase()}" else "Create VM") }
+                    Button(
+                        enabled = isDiskImage || (vmName.isNotBlank() && (!entry.requiresUserSuppliedIso || customUrl.startsWith("https://"))),
+                        modifier = Modifier.height(48.dp),
+                        onClick = {
+                            val resolvedUrl = customUrl.takeIf { it.isNotBlank() } ?: entry.officialIsoUrl
+                            if (!serverStatus.authorized && !resolvedUrl.isNullOrBlank()) {
+                                viewModel.downloadImageToAppStorage(resolvedUrl, entry.isoFilename)
+                                selectedEntry = null
+                            } else {
+                                viewModel.startOsAutoInstall(
+                                    entry = entry,
+                                    vmName = vmName,
+                                    cpuCores = (cpuCores.toIntOrNull() ?: 2).coerceIn(1, 16),
+                                    ramMb = reqRam.coerceIn(256, 16384),
+                                    diskGb = (diskGb.toIntOrNull() ?: entry.minDiskGb).coerceIn(4, 256),
+                                    customUrl = customUrl.takeIf { it.isNotBlank() }
+                                )
+                                selectedEntry = null
+                                onNavigate(if (isDesktop) "vms" else "automation")
+                            }
+                        }
+                    ) { Text(if (!serverStatus.authorized) "Save in App" else if (isDesktop) "Create VM" else if (isDiskImage) "Download ${entry.imageFormat.uppercase()}" else "Create VM") }
+                }
             },
             dismissButton = { TextButton(onClick = { selectedEntry = null }) { Text("Cancel") } }
         )
@@ -490,6 +581,7 @@ fun OsLibraryScreen(
     if (showUrlDownloadDialog) {
         var dlUrl by remember { mutableStateOf("") }
         var dlName by remember { mutableStateOf("") }
+        var saveInApp by remember { mutableStateOf(!serverStatus.authorized) }
         var saveToDisks by remember { mutableStateOf(true) }
         AlertDialog(
             onDismissRequest = { showUrlDownloadDialog = false },
@@ -516,18 +608,33 @@ fun OsLibraryScreen(
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilterChip(
-                            selected = saveToDisks,
-                            onClick = { saveToDisks = true },
-                            label = { Text("VirtualDisks (.img/.qcow2)") }
+                            selected = saveInApp,
+                            onClick = { saveInApp = true },
+                            label = { Text("App Storage") }
                         )
                         FilterChip(
-                            selected = !saveToDisks,
-                            onClick = { saveToDisks = false },
-                            label = { Text("ISOs (.iso)") }
+                            selected = !saveInApp,
+                            onClick = { saveInApp = false },
+                            label = { Text("Termux API") }
                         )
                     }
+                    if (!saveInApp) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilterChip(
+                                selected = saveToDisks,
+                                onClick = { saveToDisks = true },
+                                label = { Text("VirtualDisks") }
+                            )
+                            FilterChip(
+                                selected = !saveToDisks,
+                                onClick = { saveToDisks = false },
+                                label = { Text("ISOs") }
+                            )
+                        }
+                    }
                     Text(
-                        "Saves directly to ~/MoonVM/${if (saveToDisks) "VirtualDisks" else "ISOs"}/ via Termux Local API.",
+                        if (saveInApp) "Saves inside MoonVM app storage (filesDir). Deleted automatically if the app or app data is cleared."
+                        else "Saves directly to ~/MoonVM/${if (saveToDisks) "VirtualDisks" else "ISOs"}/ via Termux Local API.",
                         style = MaterialTheme.typography.labelSmall,
                         color = TextMuted
                     )
@@ -537,9 +644,14 @@ fun OsLibraryScreen(
                 Button(
                     enabled = dlUrl.trim().startsWith("https://"),
                     onClick = {
-                        viewModel.downloadImageUrlToLocal(dlUrl, dlName, saveToDisks)
-                        showUrlDownloadDialog = false
-                        onNavigate("automation")
+                        if (saveInApp) {
+                            viewModel.downloadImageToAppStorage(dlUrl, dlName)
+                            showUrlDownloadDialog = false
+                        } else {
+                            viewModel.downloadImageUrlToLocal(dlUrl, dlName, saveToDisks)
+                            showUrlDownloadDialog = false
+                            onNavigate("automation")
+                        }
                     }
                 ) { Text("Download") }
             },
