@@ -16,6 +16,9 @@ import com.example.moonvm.automation.AutomationTask
 import com.example.moonvm.automation.AutomationTaskType
 import com.example.moonvm.automation.AutoSetupUiState
 import com.example.moonvm.automation.TermuxAutoSetupRunner
+import com.example.moonvm.backend.DebianPrepState
+import com.example.moonvm.backend.NativeQemuRuntimeProbe
+import com.example.moonvm.backend.NativeRuntimeReport
 import com.example.moonvm.data.MoonVmRepository
 import com.example.moonvm.error.AppErrorRecord
 import com.example.moonvm.error.ErrorManager
@@ -154,6 +157,9 @@ class MoonVmViewModel(
     private val _localTelemetry = MutableStateFlow(DeviceTelemetry.collectLocalAndroid(appContext))
     val localTelemetry: StateFlow<HostTelemetry> = _localTelemetry.asStateFlow()
 
+    private val _nativeRuntimeReport = MutableStateFlow(NativeQemuRuntimeProbe.probe(appContext))
+    val nativeRuntimeReport: StateFlow<NativeRuntimeReport> = _nativeRuntimeReport.asStateFlow()
+
     private val _remoteTelemetry = MutableStateFlow<HostTelemetry?>(null)
     val remoteTelemetry: StateFlow<HostTelemetry?> = _remoteTelemetry.asStateFlow()
 
@@ -258,6 +264,7 @@ class MoonVmViewModel(
     fun refreshLocalTelemetry() {
         val warnMb = (prefsState.value as? UiState.Success)?.data?.lowMemoryWarnMb ?: 768L
         _localTelemetry.value = DeviceTelemetry.collectLocalAndroid(appContext, warnMb)
+        _nativeRuntimeReport.value = NativeQemuRuntimeProbe.probe(appContext)
     }
 
     fun buildSshConfigForHost(host: HostProfile): SshConnectionConfig? {
@@ -1255,6 +1262,18 @@ class MoonVmViewModel(
             appendLine("Local RAM: ${DeviceTelemetry.formatBytes(local.ramAvailableBytes)} / ${DeviceTelemetry.formatBytes(local.ramTotalBytes)}")
             appendLine("Local Storage: ${DeviceTelemetry.formatBytes(local.storageFreeBytes)} / ${DeviceTelemetry.formatBytes(local.storageTotalBytes)}")
             appendLine("Termux Installed: ${local.termuxDetected}")
+            val nr = _nativeRuntimeReport.value
+            appendLine("--- Native Android QEMU Runtime ---")
+            appendLine("Readiness: ${nr.readinessLabel} | Primary ABI: ${nr.primaryAbi} | Cores: ${nr.cpuCores}")
+            appendLine("RAM: ${DeviceTelemetry.formatBytes(nr.availableRamBytes)} / ${DeviceTelemetry.formatBytes(nr.totalRamBytes)}")
+            appendLine("App Storage: ${DeviceTelemetry.formatBytes(nr.appStorageFreeBytes)} / ${DeviceTelemetry.formatBytes(nr.appStorageTotalBytes)}")
+            appendLine("QEMU Libs: aarch64=${nr.qemuAarch64LibFound}, x86_64=${nr.qemuX8664LibFound}, img=${nr.qemuImgLibFound}")
+            appendLine("UEFI Firmware: arm64=${nr.uefiAarch64FirmwareFound}, x86_64=${nr.uefiX8664FirmwareFound} | KVM: ${nr.kvmAccessible}")
+            nr.missingRequirements.forEach { appendLine("Missing Native Requirement: $it") }
+            val debVm = localVms.value.firstOrNull { it.desktopPreset || it.osId?.startsWith("debian-12-desktop") == true }
+            val debState = DebianPrepState.fromRaw(debVm?.desktopStatus)
+            appendLine("Debian 12 Desktop State: ${debState.name} (${debState.label})")
+            appendLine("Sober Compatibility: INCOMPATIBLE (${NativeQemuRuntimeProbe.DebianSuiteSpec.soberCompatibilityNote})")
             appendLine("Hosts: ${hosts.size}, VMs: ${vms.size}")
             if (remote != null) {
                 appendLine("--- Remote Probe (${remote.sourceLabel}) ---")

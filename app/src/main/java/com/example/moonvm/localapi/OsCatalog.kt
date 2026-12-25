@@ -32,7 +32,10 @@ data class OsCatalogEntry(
     val isDesktopPreset: Boolean = false,
     val desktopEnvironment: String? = null,
     val usesOverlayDisk: Boolean = false,
-    val overlaySubdir: String? = null
+    val overlaySubdir: String? = null,
+    val bootMode: String = "ISO_INSTALL",
+    val prepStateDefault: String = "NOT_INSTALLED",
+    val softwareSuiteSummary: String? = null
 )
 
 /**
@@ -46,7 +49,7 @@ object OsCatalog {
         // --- DEBIAN 12 DESKTOP (XFCE) — DIRECT QCOW2 BOOT (NEW DEFAULT) ---
         OsCatalogEntry(
             id = "debian-12-desktop",
-            name = "Debian 12 Desktop (XFCE)",
+            name = "Debian 12 Bookworm",
             family = OsFamily.LINUX,
             version = "12",
             architecture = "aarch64",
@@ -63,14 +66,17 @@ object OsCatalog {
             desktopEnvironment = "XFCE4",
             usesOverlayDisk = true,
             overlaySubdir = "Debian12",
-            defaultLogin = "debian / moonvm (LightDM auto-login after first boot)",
+            bootMode = "DIRECT_QCOW2",
+            prepStateDefault = "NOT_INSTALLED",
+            softwareSuiteSummary = "XFCE4 Full, Chromium, Mousepad, Thunar, Engrampa, Galculator, LibreOffice, GIMP, Ristretto, ImageMagick, FFmpeg, PulseAudio, Flatpak, Wine (wine64)",
+            defaultLogin = "debian (per-VM generated password via cloud-init; LightDM auto-login after setup)",
             sourceLabel = "Official Debian Cloud (cloud.debian.org)",
             verifiedOfficial = true,
-            installNote = "Debian 12 Bookworm with XFCE Desktop, Chromium, LibreOffice, GIMP, Wine and development utilities. Direct QCOW2 boot."
+            installNote = "Full Debian 12 Desktop with XFCE and preinstalled applications."
         ),
         OsCatalogEntry(
             id = "debian-12-desktop-amd64",
-            name = "Debian 12 Desktop (XFCE • AMD64)",
+            name = "Debian 12 Bookworm (AMD64)",
             family = OsFamily.LINUX,
             version = "12",
             architecture = "x86_64",
@@ -87,10 +93,13 @@ object OsCatalog {
             desktopEnvironment = "XFCE4",
             usesOverlayDisk = true,
             overlaySubdir = "Debian12",
-            defaultLogin = "debian / moonvm (LightDM auto-login after first boot)",
+            bootMode = "DIRECT_QCOW2",
+            prepStateDefault = "NOT_INSTALLED",
+            softwareSuiteSummary = "XFCE4 Full, Chromium, Mousepad, Thunar, Engrampa, Galculator, LibreOffice, GIMP, Ristretto, ImageMagick, FFmpeg, PulseAudio, Flatpak, Wine (wine64 + wine32:i386)",
+            defaultLogin = "debian (per-VM generated password via cloud-init; LightDM auto-login after setup)",
             sourceLabel = "Official Debian Cloud (cloud.debian.org)",
             verifiedOfficial = true,
-            installNote = "Debian 12 Bookworm with XFCE Desktop, Chromium, LibreOffice, GIMP, Wine and development utilities. Direct QCOW2 boot. AMD64 runs via slower TCG emulation on ARM64 phones."
+            installNote = "Full Debian 12 Desktop with XFCE and preinstalled applications. AMD64 runs via slower TCG emulation on ARM64 phones."
         ),
 
         // --- OTHER VERIFIED PRE-BUILT CLOUD IMAGES (.QCOW2 / .IMG) ---

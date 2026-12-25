@@ -55,6 +55,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.moonvm.automation.AutomationTask
 import com.example.moonvm.automation.AutomationTaskStatus
+import com.example.moonvm.backend.DebianPrepState
+import com.example.moonvm.backend.NativeQemuRuntimeProbe
 import com.example.moonvm.error.ErrorSeverity
 import com.example.moonvm.model.UiState
 import com.example.moonvm.monitor.DeviceTelemetry
@@ -509,6 +511,8 @@ fun ErrorCenterScreen(
 fun DiagnosticsScreen(viewModel: MoonVmViewModel) {
     val context = LocalContext.current
     val localTel by viewModel.localTelemetry.collectAsStateWithLifecycle()
+    val nativeRuntime by viewModel.nativeRuntimeReport.collectAsStateWithLifecycle()
+    val localVms by viewModel.localVms.collectAsStateWithLifecycle()
     val remoteTel by viewModel.remoteTelemetry.collectAsStateWithLifecycle()
     val hostsState by viewModel.hostsState.collectAsStateWithLifecycle()
     val selectedHostId by viewModel.selectedHostId.collectAsStateWithLifecycle()
@@ -517,6 +521,8 @@ fun DiagnosticsScreen(viewModel: MoonVmViewModel) {
     val hosts = (hostsState as? UiState.Success)?.data ?: emptyList()
     val activeHost = hosts.firstOrNull { it.id == selectedHostId } ?: hosts.firstOrNull()
     val checks = DeviceTelemetry.buildDiagnosticChecks(localTel, remoteTel, hosts.size)
+    val debianVm = localVms.firstOrNull { it.desktopPreset || it.osId?.startsWith("debian-12-desktop") == true }
+    val debianState = DebianPrepState.fromRaw(debianVm?.desktopStatus)
 
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(16.dp),
@@ -556,6 +562,86 @@ fun DiagnosticsScreen(viewModel: MoonVmViewModel) {
                     Spacer(Modifier.width(6.dp))
                     Text(if (isProbing) "Probing ${activeHost.name}..." else "Run Full Environment Probe on ${activeHost.name}")
                 }
+            }
+        }
+
+        item {
+            GlassCard(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "Native Android QEMU Runtime",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = LuminousCyan,
+                        modifier = Modifier.weight(1f)
+                    )
+                    StatusPill(
+                        label = if (nativeRuntime.nativeQemuAvailable) "READY" else "MISSING LIBS",
+                        dotColor = if (nativeRuntime.nativeQemuAvailable) StatusRunning else StatusWarning,
+                        containerColor = if (nativeRuntime.nativeQemuAvailable) StatusRunningContainer else StatusWarningContainer
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                DiagRow("Primary ABI", "${nativeRuntime.primaryAbi} (${nativeRuntime.supportedAbis.joinToString("/")})")
+                DiagRow("CPU Cores", nativeRuntime.cpuCores.toString())
+                DiagRow("RAM Free / Total", "${DeviceTelemetry.formatBytes(nativeRuntime.availableRamBytes)} / ${DeviceTelemetry.formatBytes(nativeRuntime.totalRamBytes)}")
+                DiagRow("App Storage Free / Total", "${DeviceTelemetry.formatBytes(nativeRuntime.appStorageFreeBytes)} / ${DeviceTelemetry.formatBytes(nativeRuntime.appStorageTotalBytes)}")
+                DiagRow("libqemu-system-aarch64.so", if (nativeRuntime.qemuAarch64LibFound) "Found" else "Missing")
+                DiagRow("libqemu-system-x86_64.so", if (nativeRuntime.qemuX8664LibFound) "Found" else "Missing")
+                DiagRow("libqemu-img.so", if (nativeRuntime.qemuImgLibFound) "Found" else "Missing")
+                DiagRow("UEFI Firmware", "arm64=${nativeRuntime.uefiAarch64FirmwareFound}, x86_64=${nativeRuntime.uefiX8664FirmwareFound}")
+                DiagRow("/dev/kvm Access", if (nativeRuntime.kvmAccessible) "Accessible" else "Unavailable (TCG only)")
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    nativeRuntime.integrationNote,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondary
+                )
+            }
+        }
+
+        item {
+            GlassCard(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "Debian 12 Bookworm Desktop",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = LuminousCyan,
+                        modifier = Modifier.weight(1f)
+                    )
+                    StatusPill(
+                        label = debianState.name,
+                        dotColor = when (debianState) {
+                            DebianPrepState.DESKTOP_READY, DebianPrepState.RUNNING -> StatusRunning
+                            DebianPrepState.ERROR -> StatusWarning
+                            else -> LuminousCyan
+                        },
+                        containerColor = when (debianState) {
+                            DebianPrepState.DESKTOP_READY, DebianPrepState.RUNNING -> StatusRunningContainer
+                            else -> StatusWarningContainer
+                        }
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                DiagRow("Preparation State", debianState.label)
+                DiagRow("Boot Mode", "Direct QCOW2 + Cloud-Init (No noVNC)")
+                DiagRow("Core Suite Packages", "${NativeQemuRuntimeProbe.DebianSuiteSpec.coreMandatoryPackages.size} mandatory")
+                DiagRow("Optional Suite Packages", "${NativeQemuRuntimeProbe.DebianSuiteSpec.optionalPackages.size} optional")
+                DiagRow("Wine Strategy", "wine64 on ARM64; wine64 + wine32:i386 on AMD64")
+                DiagRow("Sober (Flatpak)", "INCOMPATIBLE (No Vulkan under TCG)")
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    NativeQemuRuntimeProbe.DebianSuiteSpec.soberCompatibilityNote,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextMuted
+                )
             }
         }
 

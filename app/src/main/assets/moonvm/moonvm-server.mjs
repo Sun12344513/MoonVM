@@ -574,7 +574,7 @@ function downloadIsoStreaming(urlStr, filename, expectedSha256, allowAnyHttps = 
   return { taskId: task.id, filename: safeName, path: destPath };
 }
 
-function buildCloudInitSeedIso(vmId, vmName, username = 'debian', password = 'moonvm', desktopMode = false, arch = 'aarch64') {
+function buildCloudInitSeedIso(vmId, vmName, username = 'debian', password = null, desktopMode = false, arch = 'aarch64') {
   const isoTool = whichBinary('xorriso') || whichBinary('genisoimage') || whichBinary('mkisofs');
   if (!isoTool) return null;
   const seedDir = path.join(DIRS.tmp, `seed_${safeId(vmId)}`);
@@ -582,6 +582,9 @@ function buildCloudInitSeedIso(vmId, vmName, username = 'debian', password = 'mo
   const hostname = safeId(vmName, 'moonvm-debian').toLowerCase().replace(/[^a-z0-9-]/g, '-').slice(0, 32) || 'moonvm-debian';
   const metaData = `instance-id: ${safeId(vmId)}\nlocal-hostname: ${hostname}\n`;
   const isAmd64 = String(arch).toLowerCase().includes('x86') || String(arch).toLowerCase().includes('amd64');
+  const resolvedPassword = (typeof password === 'string' && password.trim().length > 0)
+    ? password.trim()
+    : crypto.randomBytes(12).toString('base64url');
 
   const baseUserData = [
     '#cloud-config',
@@ -593,8 +596,8 @@ function buildCloudInitSeedIso(vmId, vmName, username = 'debian', password = 'mo
     'chpasswd:',
     '  expire: false',
     '  list: |',
-    `    root:${password}`,
-    `    ${username}:${password}`,
+    `    root:${resolvedPassword}`,
+    `    ${username}:${resolvedPassword}`,
     'users:',
     `  - name: ${username}`,
     '    groups: [sudo, audio, video, netdev, plugdev]',
@@ -604,34 +607,160 @@ function buildCloudInitSeedIso(vmId, vmName, username = 'debian', password = 'mo
   ];
 
   if (desktopMode) {
+    const coreDesktopPkgs = [
+      'xfce4', 'xfce4-goodies', 'xfce4-session', 'xfce4-panel', 'xfdesktop4', 'xfwm4',
+      'xfce4-settings', 'xfce4-appfinder', 'xfce4-terminal', 'xfce4-taskmanager',
+      'xfce4-screenshooter', 'xfce4-power-manager', 'xfce4-notifyd', 'xfce4-pulseaudio-plugin',
+      'thunar', 'thunar-archive-plugin', 'exo-utils', 'gvfs', 'gvfs-backends', 'tumbler',
+      'dbus-x11', 'xorg', 'xinit', 'lightdm', 'lightdm-gtk-greeter',
+      'xdg-utils', 'xdg-user-dirs', 'policykit-1', 'desktop-base',
+    ].join(' ');
+    const coreAppsPkgs = [
+      'chromium', 'mousepad', 'engrampa', 'galculator',
+      'libreoffice-writer', 'libreoffice-calc', 'libreoffice-impress',
+      'gimp', 'ristretto', 'imagemagick', 'ffmpeg',
+      'pulseaudio', 'pavucontrol', 'alsa-utils', 'libasound2-plugins',
+      'gstreamer1.0-plugins-base', 'gstreamer1.0-plugins-good', 'gstreamer1.0-libav',
+    ].join(' ');
+    const coreToolsPkgs = [
+      'python3', 'git', 'nano', 'vim', 'htop', 'tmux', 'curl', 'wget', 'unzip', 'zip',
+      'jq', 'xterm', 'net-tools', 'iproute2', 'dnsutils', 'iputils-ping',
+      'traceroute', 'whois', 'procps', 'sudo',
+      'fonts-noto-core', 'fonts-noto-color-emoji', 'fonts-dejavu', 'fonts-liberation', 'fonts-roboto',
+      'adwaita-icon-theme', 'tango-icon-theme', 'xrdp',
+    ].join(' ');
+    const optionalPkgs = [
+      'flatpak', 'bubblewrap', 'xdg-desktop-portal', 'zenity',
+      'papirus-icon-theme', 'p7zip-full', 'unrar-free', 'cabextract', 'icoutils',
+      'ripgrep', 'neofetch',
+    ].join(' ');
+
     const provisionScript = [
       '#!/bin/bash',
-      'set -u',
+      'set -uo pipefail',
       'MARKER="/var/lib/moonvm/desktop-ready"',
-      'LOG="/var/log/moonvm-install.log"',
-      'STATUS="/var/lib/moonvm/status"',
-      'mkdir -p /var/lib/moonvm /etc/lightdm/lightdm.conf.d',
+      'LOG="/var/log/moonvm-desktop-setup.log"',
+      'STATUS_TXT="/var/lib/moonvm/status"',
+      'STATUS_JSON="/var/lib/moonvm/desktop-status.json"',
+      'mkdir -p /var/lib/moonvm /etc/lightdm/lightdm.conf.d /usr/share/mime/packages /usr/local/bin',
       'if [ -f "$MARKER" ]; then exit 0; fi',
-      'echo "installing" > "$STATUS"',
       'exec >>"$LOG" 2>&1',
+      'echo "PREPARING" > "$STATUS_TXT"',
       'export DEBIAN_FRONTEND=noninteractive',
-      'apt-get update -y || true',
-      // Core Desktop & Display Manager (XFCE4 + Xorg + LightDM + XRDP + Audio)
-      'apt-get install -y --no-install-recommends xfce4 xfce4-goodies xfce4-terminal xfce4-taskmanager thunar thunar-archive-plugin mousepad xfdesktop4 xfce4-panel xfce4-pulseaudio-plugin xorg xinit lightdm lightdm-gtk-greeter dbus-x11 pulseaudio pavucontrol alsa-utils xrdp desktop-base || true',
-      // Browser, Office, Graphics, Multimedia, Dev & Utilities
-      'apt-get install -y --no-install-recommends chromium libreoffice-writer libreoffice-calc libreoffice-impress gimp ristretto imagemagick ffmpeg python3 git nano vim htop tmux curl wget unzip zip jq galculator engrampa flatpak zenity net-tools iproute2 fonts-noto fonts-noto-color-emoji fonts-dejavu fonts-liberation fonts-roboto || true',
-      // Windows Compatibility (Wine/Wine64, plus Wine32 on amd64 only)
+      'MISSING_CORE=()',
+      'MISSING_OPTIONAL=()',
+      'apt_recover() {',
+      '  dpkg --configure -a || true',
+      '  apt-get install -f -y || true',
+      '}',
+      'apt_retry() {',
+      '  local desc="$1"; shift',
+      '  local attempt=1',
+      '  while [ "$attempt" -le 3 ]; do',
+      '    echo "[INFO] ($attempt/3) $desc"',
+      '    if "$@"; then return 0; fi',
+      '    echo "[WARN] Failed attempt $attempt for: $desc"',
+      '    apt_recover',
+      '    attempt=$((attempt + 1))',
+      '    sleep 3',
+      '  done',
+      '  echo "[ERROR] Exhausted retries for: $desc"',
+      '  return 1',
+      '}',
+      'write_status_json() {',
+      '  local state="$1"',
+      '  local wine_ok="$2"',
+      '  local mc mo',
+      '  mc=$(printf \'"%s",\' "${MISSING_CORE[@]+"${MISSING_CORE[@]}"}" | sed \'s/,$//\')',
+      '  mo=$(printf \'"%s",\' "${MISSING_OPTIONAL[@]+"${MISSING_OPTIONAL[@]}"}" | sed \'s/,$//\')',
+      '  printf \'{"state":"%s","updatedAt":"%s","arch":"%s","wineReady":%s,"soberCompatible":false,"soberNote":"Incompatible under TCG without Vulkan passthrough","missingCore":[%s],"missingOptional":[%s]}\\n\' \\',
+      '    "$state" "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" "$(dpkg --print-architecture 2>/dev/null || uname -m)" "$wine_ok" "$mc" "$mo" > "$STATUS_JSON"',
+      '  echo "$state" > "$STATUS_TXT"',
+      '}',
+      // Mandatory APT update & core desktop/app installation (NO || true)
+      'if ! apt_retry "apt-get update" apt-get update -y; then',
+      '  MISSING_CORE+=("apt-update")',
+      '  write_status_json "ERROR" "false"',
+      '  exit 1',
+      'fi',
+      `if ! apt_retry "Install core XFCE4 desktop" apt-get install -y --no-install-recommends ${coreDesktopPkgs}; then`,
+      '  MISSING_CORE+=("xfce4-core")',
+      'fi',
+      `if ! apt_retry "Install core desktop apps & audio" apt-get install -y --no-install-recommends ${coreAppsPkgs}; then`,
+      '  MISSING_CORE+=("core-apps")',
+      'fi',
+      `if ! apt_retry "Install core CLI, network, fonts & themes" apt-get install -y --no-install-recommends ${coreToolsPkgs}; then`,
+      '  MISSING_CORE+=("core-tools")',
+      'fi',
+      // Optional suite (failures downgrade to DEGRADED rather than silent DESKTOP_READY)
+      `for pkg in ${optionalPkgs}; do`,
+      '  if ! apt_retry "Install optional package $pkg" apt-get install -y --no-install-recommends "$pkg"; then',
+      '    MISSING_OPTIONAL+=("$pkg")',
+      '  fi',
+      'done',
+      'if command -v flatpak >/dev/null 2>&1; then',
+      '  flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo || MISSING_OPTIONAL+=("flathub-remote")',
+      'fi',
+      // Windows compatibility (Wine64 everywhere; wine32:i386 ONLY on amd64)
+      'WINE_READY="false"',
       ...(isAmd64
-        ? ['dpkg --add-architecture i386 || true', 'apt-get update -y || true', 'apt-get install -y wine wine64 wine32 || apt-get install -y wine || true']
-        : ['apt-get install -y wine wine64 || apt-get install -y wine || true']),
-      // Configure LightDM auto-login straight into XFCE desktop
+        ? [
+          'if dpkg --add-architecture i386 && apt_retry "apt-get update (i386)" apt-get update -y && apt_retry "Install Wine (amd64+i386)" apt-get install -y wine wine64 wine32:i386 wine64-preloader fonts-wine; then WINE_READY="true"; else MISSING_OPTIONAL+=("wine"); fi',
+        ]
+        : [
+          'if apt_retry "Install Wine (wine64)" apt-get install -y wine wine64 wine64-preloader fonts-wine; then WINE_READY="true"; else MISSING_OPTIONAL+=("wine64"); fi',
+        ]),
+      // Custom Wine launcher with per-VM persistent WINEPREFIX and clear error reporting
+      `cat > /usr/local/bin/moonvm-wine-launcher <<'WINEEOF'`,
+      '#!/usr/bin/env bash',
+      'set -u',
+      'TARGET="${1:-}"',
+      'WINE_BIN="$(command -v wine64 || command -v wine || true)"',
+      'if [ -z "$WINE_BIN" ]; then',
+      '  MSG="Wine runtime is not installed or unsupported on architecture $(uname -m). Check MoonVM Diagnostics."',
+      '  command -v zenity >/dev/null 2>&1 && zenity --error --title="MoonVM Wine Launcher" --text="$MSG" || echo "[ERROR] $MSG" >&2',
+      '  exit 1',
+      'fi',
+      'export WINEPREFIX="${MOONVM_WINEPREFIX:-$HOME/.wine-moonvm}"',
+      'mkdir -p "$WINEPREFIX"',
+      'if [ -z "$TARGET" ]; then exec "$WINE_BIN" winefile; fi',
+      'case "${TARGET,,}" in',
+      '  *.msi) exec "$WINE_BIN" msiexec /i "$TARGET" ;;',
+      '  *.lnk) exec "$WINE_BIN" start /unix "$TARGET" ;;',
+      '  *)     exec "$WINE_BIN" "$TARGET" ;;',
+      'esac',
+      'WINEEOF',
+      'chmod +x /usr/local/bin/moonvm-wine-launcher',
+      // MIME associations so Engrampa never hijacks .exe/.msi/.lnk
+      `cat > /usr/share/mime/packages/moonvm-windows.xml <<'MIMEEOF'`,
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">',
+      '  <mime-type type="application/x-ms-dos-executable"><comment>Windows Executable</comment><glob pattern="*.exe"/></mime-type>',
+      '  <mime-type type="application/x-msi"><comment>Windows Installer</comment><glob pattern="*.msi"/></mime-type>',
+      '  <mime-type type="application/x-ms-lnk"><comment>Windows Shortcut</comment><glob pattern="*.lnk"/></mime-type>',
+      '</mime-info>',
+      'MIMEEOF',
+      `cat > /usr/share/applications/moonvm-wine-launcher.desktop <<'WDESK'`,
+      '[Desktop Entry]',
+      'Version=1.0',
+      'Type=Application',
+      'Name=Run Windows Application (Wine)',
+      'Exec=/usr/local/bin/moonvm-wine-launcher %f',
+      'Icon=wine',
+      'Terminal=false',
+      'MimeType=application/x-ms-dos-executable;application/vnd.microsoft.portable-executable;application/x-msdownload;application/x-msi;application/x-ms-shortcut;application/x-ms-lnk;application/x-wine-extension-lnk;',
+      'Categories=Utility;Emulator;',
+      'WDESK',
+      'command -v update-mime-database >/dev/null 2>&1 && update-mime-database /usr/share/mime || true',
+      'command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database /usr/share/applications || true',
+      // LightDM auto-login straight into XFCE desktop
       `cat > /etc/lightdm/lightdm.conf.d/50-moonvm-autologin.conf <<'LDEOF'`,
       '[Seat:*]',
       `autologin-user=${username}`,
       'autologin-user-timeout=0',
       'user-session=xfce',
       'LDEOF',
-      // Configure desktop wallpaper, bottom panel dock, and launchers (NO noVNC)
+      // Wallpaper, XFCE settings, default apps, hotkeys & conditional launchers (NO noVNC)
       `HOME_DIR="/home/${username}"`,
       'mkdir -p "$HOME_DIR/Desktop" "$HOME_DIR/.config/xfce4/xfconf/xfce-perchannel-xml" "$HOME_DIR/.local/share/backgrounds"',
       `cat > "$HOME_DIR/.local/share/backgrounds/moonvm-xfce-blue.svg" <<'SVGEOF'`,
@@ -647,27 +776,55 @@ function buildCloudInitSeedIso(vmId, vmName, username = 'debian', password = 'mo
       '<?xml version="1.0" encoding="UTF-8"?>',
       '<channel name="xfce4-desktop" version="1.0"><property name="backdrop" type="empty"><property name="screen0" type="empty"><property name="monitor0" type="empty"><property name="workspace0" type="empty"><property name="color-style" type="int" value="0"/><property name="image-style" type="int" value="5"/><property name="last-image" type="string" value="$WALL"/></property></property><property name="monitorVirtual-1" type="empty"><property name="workspace0" type="empty"><property name="color-style" type="int" value="0"/><property name="image-style" type="int" value="5"/><property name="last-image" type="string" value="$WALL"/></property></property></property></property></channel>',
       'XMLEOF',
-      'mk_sc() { printf "[Desktop Entry]\\nVersion=1.0\\nType=Application\\nName=%s\\nExec=%s\\nIcon=%s\\nTerminal=false\\n" "$2" "$3" "$4" > "$HOME_DIR/Desktop/$1"; chmod +x "$HOME_DIR/Desktop/$1"; }',
-      'mk_sc Chromium.desktop Chromium "chromium --no-sandbox" chromium',
-      'mk_sc Terminal.desktop "Terminal (F4)" xfce4-terminal utilities-terminal',
-      'mk_sc TextEditor.desktop "Text Editor" mousepad accessories-text-editor',
-      'mk_sc ImageViewer.desktop "Image Viewer" ristretto ristretto',
-      'mk_sc TaskManager.desktop "Task Manager" xfce4-taskmanager utilities-system-monitor',
-      'mk_sc Calculator.desktop Calculator galculator accessories-calculator',
-      'mk_sc ArchiveManager.desktop "Archive Manager" engrampa package-x-generic',
-      'mk_sc FileSystem.desktop "File System" "thunar /" drive-harddisk',
-      `mk_sc Home.desktop Home "thunar $HOME_DIR" user-home`,
+      `cat > "$HOME_DIR/.config/xfce4/helpers.rc" <<'HELPEOF'`,
+      'WebBrowser=chromium',
+      'FileManager=Thunar',
+      'TerminalEmulator=xfce4-terminal',
+      'HELPEOF',
       `cat > "$HOME_DIR/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-keyboard-shortcuts.xml" <<'KBEOF'`,
       '<?xml version="1.0" encoding="UTF-8"?>',
-      '<channel name="xfce4-keyboard-shortcuts" version="1.0"><property name="commands" type="empty"><property name="custom" type="empty"><property name="F4" type="string" value="xfce4-terminal"/><property name="&lt;Primary&gt;&lt;Shift&gt;Escape" type="string" value="xfce4-taskmanager"/><property name="&lt;Primary&gt;&lt;Alt&gt;t" type="string" value="xfce4-terminal"/></property></property></channel>',
+      '<channel name="xfce4-keyboard-shortcuts" version="1.0"><property name="commands" type="empty"><property name="custom" type="empty"><property name="F2" type="string" value="xfce4-appfinder"/><property name="F3" type="string" value="thunar"/><property name="F4" type="string" value="xfce4-terminal"/><property name="&lt;Super&gt;e" type="string" value="thunar"/><property name="&lt;Super&gt;b" type="string" value="chromium --no-sandbox"/><property name="&lt;Primary&gt;&lt;Shift&gt;Escape" type="string" value="xfce4-taskmanager"/><property name="&lt;Primary&gt;&lt;Alt&gt;t" type="string" value="xfce4-terminal"/><property name="Print" type="string" value="xfce4-screenshooter"/></property></property></channel>',
       'KBEOF',
+      'mk_sc() { if command -v "$5" >/dev/null 2>&1; then printf "[Desktop Entry]\\nVersion=1.0\\nType=Application\\nName=%s\\nExec=%s\\nIcon=%s\\nTerminal=false\\n" "$2" "$3" "$4" > "$HOME_DIR/Desktop/$1"; chmod +x "$HOME_DIR/Desktop/$1"; fi; }',
+      'CHROME_BIN="$(command -v chromium || command -v chromium-browser || true)"',
+      '[ -n "$CHROME_BIN" ] && mk_sc Chromium.desktop Chromium "$CHROME_BIN --no-sandbox" chromium "$(basename "$CHROME_BIN")"',
+      'mk_sc FileSystem.desktop "File System" "thunar /" drive-harddisk thunar',
+      `mk_sc Home.desktop Home "thunar $HOME_DIR" user-home thunar`,
+      'mk_sc Terminal.desktop "Terminal (F4)" xfce4-terminal utilities-terminal xfce4-terminal',
+      'mk_sc TaskManager.desktop "Task Manager" xfce4-taskmanager utilities-system-monitor xfce4-taskmanager',
+      'mk_sc AllApps.desktop "All Applications" xfce4-appfinder applications-other xfce4-appfinder',
+      'mk_sc TextEditor.desktop "Text Editor" mousepad accessories-text-editor mousepad',
+      'mk_sc ArchiveManager.desktop "Archive Manager" engrampa package-x-generic engrampa',
+      'mk_sc Calculator.desktop Calculator galculator accessories-calculator galculator',
+      'mk_sc ImageViewer.desktop "Image Viewer" ristretto ristretto ristretto',
+      'mk_sc GIMP.desktop GIMP gimp gimp gimp',
+      'mk_sc LibreWriter.desktop "LibreOffice Writer" "libreoffice --writer" libreoffice-writer libreoffice',
+      'mk_sc LibreCalc.desktop "LibreOffice Calc" "libreoffice --calc" libreoffice-calc libreoffice',
+      'mk_sc LibreImpress.desktop "LibreOffice Impress" "libreoffice --impress" libreoffice-impress libreoffice',
+      'if [ "$WINE_READY" = "true" ]; then mk_sc WineLauncher.desktop "Run Windows Application (Wine)" /usr/local/bin/moonvm-wine-launcher wine moonvm-wine-launcher; fi',
+      // Default MIME associations for user
+      `su - ${username} -c 'xdg-mime default chromium.desktop x-scheme-handler/http x-scheme-handler/https text/html 2>/dev/null || true; xdg-mime default moonvm-wine-launcher.desktop application/x-ms-dos-executable application/vnd.microsoft.portable-executable application/x-msdownload application/x-msi application/x-ms-shortcut application/x-ms-lnk application/x-wine-extension-lnk 2>/dev/null || true' || true`,
       `chown -R ${username}:${username} "$HOME_DIR"`,
-      'systemctl enable lightdm || true',
-      'systemctl set-default graphical.target || true',
-      'systemctl enable xrdp || true',
+      // Strict binary verification gate before writing desktop-ready marker
+      'for req in xfce4-session xfwm4 xfce4-panel xfdesktop xfce4-terminal xfce4-taskmanager thunar mousepad engrampa galculator ristretto libreoffice gimp ffmpeg pulseaudio lightdm; do',
+      '  if ! command -v "$req" >/dev/null 2>&1; then MISSING_CORE+=("bin:$req"); fi',
+      'done',
+      'if ! command -v chromium >/dev/null 2>&1 && ! command -v chromium-browser >/dev/null 2>&1; then MISSING_CORE+=("bin:chromium"); fi',
+      'if [ "${#MISSING_CORE[@]}" -gt 0 ]; then',
+      '  echo "[ERROR] Mandatory components missing: ${MISSING_CORE[*]}"',
+      '  write_status_json "ERROR" "$WINE_READY"',
+      '  exit 2',
+      'fi',
+      'systemctl enable lightdm',
+      'systemctl set-default graphical.target',
+      'systemctl enable xrdp || MISSING_OPTIONAL+=("xrdp-service")',
+      'if [ "${#MISSING_OPTIONAL[@]}" -gt 0 ]; then',
+      '  write_status_json "DEGRADED" "$WINE_READY"',
+      'else',
+      '  write_status_json "DESKTOP_READY" "$WINE_READY"',
+      'fi',
       'date -u +"%Y-%m-%dT%H:%M:%SZ" > "$MARKER"',
-      'echo "ready" > "$STATUS"',
-      'systemctl start lightdm || reboot || true',
+      'systemctl start lightdm || reboot',
     ].join('\n');
 
     baseUserData.push('write_files:');
@@ -1082,12 +1239,14 @@ const server = http.createServer(async (req, res) => {
 
       const needsCloudSeed = isDesktopPreset || Boolean(body.cloudInitSeed) || /generic|cloudimg/i.test(path.basename(existingDisk || diskPath));
       const cloudUser = safeId(body.cloudInitUser || (isDesktopPreset ? 'debian' : 'moonvm'), isDesktopPreset ? 'debian' : 'moonvm');
-      const cloudPass = String(body.cloudInitPass || 'moonvm');
+      const cloudPass = (typeof body.cloudInitPass === 'string' && body.cloudInitPass.trim().length > 0)
+        ? body.cloudInitPass.trim()
+        : crypto.randomBytes(12).toString('base64url');
       const seedIsoPath = needsCloudSeed
         ? buildCloudInitSeedIso(id, name, cloudUser, cloudPass, isDesktopPreset, archStr)
         : null;
       if (seedIsoPath) {
-        appendLog('INFO', `Created cloud-init seed ISO (${path.basename(seedIsoPath)}) — login ${cloudUser}/${cloudPass}${isDesktopPreset ? ' (first-boot XFCE4 desktop setup enabled)' : ''}`, id);
+        appendLog('INFO', `Created cloud-init seed ISO (${path.basename(seedIsoPath)}) for user '${cloudUser}' (per-VM password applied; not logged)${isDesktopPreset ? ' — first-boot Debian 12 XFCE4 desktop verification enabled' : ''}`, id);
       } else if (needsCloudSeed) {
         appendLog('WARN', 'cloud-init seed ISO skipped because xorriso/genisoimage/mkisofs is missing. Install xorriso via Dependencies.', id);
       }
