@@ -339,27 +339,6 @@ fun MoonVmWorkstation(
                             "SYSTEM" to listOf("automation", "diagnostics", "errors", "logs", "settings")
                         )
                     }
-                    val badgeColors = remember {
-                        mapOf(
-                            "dashboard" to Color(0xFF0A84FF),
-                            "vms" to Color(0xFF5E5CE6),
-                            "deploy" to Color(0xFF30D158),
-                            "desktop" to Color(0xFF64D2FF),
-                            "ssh" to Color(0xFFFF9F0A),
-                            "files" to Color(0xFF0A84FF),
-                            "auto_setup" to Color(0xFFBF5AF2),
-                            "os_library" to Color(0xFF5AC8FA),
-                            "storage" to Color(0xFF8E8E93),
-                            "iso" to Color(0xFFFF375F),
-                            "snapshots" to Color(0xFF32ADE6),
-                            "network" to Color(0xFF30D158),
-                            "automation" to Color(0xFFFF9F0A),
-                            "diagnostics" to Color(0xFF30D158),
-                            "errors" to Color(0xFFFF453A),
-                            "logs" to Color(0xFF63E6FF),
-                            "settings" to Color(0xFF8E8E93)
-                        )
-                    }
 
                     Column(
                         modifier = Modifier
@@ -367,8 +346,8 @@ fun MoonVmWorkstation(
                             .background(
                                 Brush.verticalGradient(
                                     listOf(
-                                        Color(0xFF172133).copy(alpha = 0.72f),
-                                        Color(0xFF0D131E).copy(alpha = 0.96f)
+                                        Color(0xFF141E2E).copy(alpha = 0.88f),
+                                        Color(0xFF0C121C).copy(alpha = 0.98f)
                                     )
                                 )
                             )
@@ -377,7 +356,7 @@ fun MoonVmWorkstation(
                             .verticalScroll(rememberScrollState())
                             .padding(horizontal = 14.dp, vertical = 14.dp)
                     ) {
-                        // Apple-style Sidebar Header
+                        // Modern understated Sidebar Header with unified app-blue depth
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -389,29 +368,51 @@ fun MoonVmWorkstation(
                             ) {
                                 Surface(
                                     shape = RoundedCornerShape(14.dp),
-                                    color = ElectricBlue.copy(alpha = 0.20f),
-                                    border = BorderStroke(1.dp, LuminousCyan.copy(alpha = 0.45f)),
+                                    color = Color.Transparent,
+                                    shadowElevation = 8.dp,
+                                    border = BorderStroke(
+                                        0.9.dp,
+                                        Brush.verticalGradient(
+                                            listOf(
+                                                Color(0xFF8AB8FF).copy(alpha = 0.50f),
+                                                ElectricBlue.copy(alpha = 0.14f),
+                                                Color.Black.copy(alpha = 0.35f)
+                                            )
+                                        )
+                                    ),
                                     modifier = Modifier.size(42.dp)
                                 ) {
-                                    Box(contentAlignment = Alignment.Center) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .background(
+                                                Brush.verticalGradient(
+                                                    listOf(
+                                                        Color(0xFF233E68),
+                                                        Color(0xFF12233D)
+                                                    )
+                                                )
+                                            ),
+                                        contentAlignment = Alignment.Center
+                                    ) {
                                         Icon(
                                             Icons.Outlined.Computer,
                                             contentDescription = null,
-                                            tint = LuminousCyan,
-                                            modifier = Modifier.size(22.dp)
+                                            tint = Color(0xFFDCEBFF),
+                                            modifier = Modifier.size(21.dp)
                                         )
                                     }
                                 }
                                 Column {
                                     Text(
                                         "MoonVM",
-                                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
-                                        color = Color(0xFFF5F7FA)
+                                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold),
+                                        color = Color(0xFFEDF3FB)
                                     )
                                     Text(
                                         text = if (userName.isNotBlank()) userName else "Workstation",
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = Color(0xFF98A6B8)
+                                        color = Color(0xFF8295AF)
                                     )
                                 }
                             }
@@ -420,14 +421,21 @@ fun MoonVmWorkstation(
                             ) {
                                 Surface(
                                     shape = RoundedCornerShape(50),
-                                    color = Color.White.copy(alpha = 0.08f),
+                                    color = Color(0xFF182436),
+                                    shadowElevation = 3.dp,
+                                    border = BorderStroke(
+                                        0.6.dp,
+                                        Brush.verticalGradient(
+                                            listOf(Color.White.copy(alpha = 0.16f), Color.Black.copy(alpha = 0.30f))
+                                        )
+                                    ),
                                     modifier = Modifier.size(32.dp)
                                 ) {
                                     Box(contentAlignment = Alignment.Center) {
                                         Icon(
                                             Icons.Outlined.Close,
                                             contentDescription = "Close navigation menu",
-                                            tint = Color(0xFFD0D9E6),
+                                            tint = Color(0xFFAEC0D8),
                                             modifier = Modifier.size(16.dp)
                                         )
                                     }
@@ -441,16 +449,21 @@ fun MoonVmWorkstation(
                             Text(
                                 text = title,
                                 style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                color = Color(0xFF7B8BA1),
+                                color = Color(0xFF6B7F99),
                                 modifier = Modifier.padding(start = 10.dp, bottom = 6.dp, top = if (sIdx == 0) 0.dp else 14.dp)
                             )
                             Surface(
                                 shape = RoundedCornerShape(20.dp),
-                                color = Color(0xFF161F2E).copy(alpha = 0.72f),
+                                color = Color(0xFF111A28).copy(alpha = 0.88f),
+                                shadowElevation = 6.dp,
                                 border = BorderStroke(
                                     0.75.dp,
                                     Brush.verticalGradient(
-                                        listOf(Color.White.copy(alpha = 0.16f), Color.White.copy(alpha = 0.04f))
+                                        listOf(
+                                            Color(0xFF6EA3F2).copy(alpha = 0.18f),
+                                            Color.White.copy(alpha = 0.05f),
+                                            Color.Black.copy(alpha = 0.30f)
+                                        )
                                     )
                                 ),
                                 modifier = Modifier.fillMaxWidth()
@@ -459,15 +472,37 @@ fun MoonVmWorkstation(
                                     val items = routes.mapNotNull { destByRoute[it] }
                                     items.forEachIndexed { iIdx, dest ->
                                         val selected = currentRoute == dest.route
-                                        val badgeTint = badgeColors[dest.route] ?: ElectricBlue
                                         Surface(
                                             shape = RoundedCornerShape(15.dp),
-                                            color = if (selected) ElectricBlue.copy(alpha = 0.22f) else Color.Transparent,
-                                            border = if (selected) BorderStroke(0.75.dp, LuminousCyan.copy(alpha = 0.45f)) else null,
+                                            color = Color.Transparent,
+                                            shadowElevation = if (selected) 5.dp else 0.dp,
+                                            border = if (selected) {
+                                                BorderStroke(
+                                                    0.8.dp,
+                                                    Brush.verticalGradient(
+                                                        listOf(
+                                                            Color(0xFF7CB4FF).copy(alpha = 0.42f),
+                                                            ElectricBlue.copy(alpha = 0.16f)
+                                                        )
+                                                    )
+                                                )
+                                            } else null,
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .height(48.dp)
                                                 .clip(RoundedCornerShape(15.dp))
+                                                .then(
+                                                    if (selected) {
+                                                        Modifier.background(
+                                                            Brush.verticalGradient(
+                                                                listOf(
+                                                                    ElectricBlue.copy(alpha = 0.24f),
+                                                                    ElectricBlueContainer.copy(alpha = 0.42f)
+                                                                )
+                                                            )
+                                                        )
+                                                    } else Modifier
+                                                )
                                                 .clickable {
                                                     currentRoute = dest.route
                                                     scope.launch { drawerState.close() }
@@ -480,16 +515,55 @@ fun MoonVmWorkstation(
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(12.dp)
                                             ) {
+                                                // Unified calm app-blue icon tile with subtle top-lit shadow depth
                                                 Surface(
                                                     shape = RoundedCornerShape(9.dp),
-                                                    color = badgeTint.copy(alpha = if (selected) 0.95f else 0.20f),
-                                                    modifier = Modifier.size(30.dp)
+                                                    color = Color.Transparent,
+                                                    shadowElevation = if (selected) 7.dp else 4.dp,
+                                                    border = BorderStroke(
+                                                        0.75.dp,
+                                                        Brush.verticalGradient(
+                                                            if (selected) {
+                                                                listOf(
+                                                                    Color(0xFFB3D4FF).copy(alpha = 0.55f),
+                                                                    ElectricBlue.copy(alpha = 0.22f),
+                                                                    Color.Black.copy(alpha = 0.28f)
+                                                                )
+                                                            } else {
+                                                                listOf(
+                                                                    Color(0xFF7AAEF5).copy(alpha = 0.26f),
+                                                                    Color.White.copy(alpha = 0.05f),
+                                                                    Color.Black.copy(alpha = 0.36f)
+                                                                )
+                                                            }
+                                                        )
+                                                    ),
+                                                    modifier = Modifier.size(32.dp)
                                                 ) {
-                                                    Box(contentAlignment = Alignment.Center) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .fillMaxSize()
+                                                            .background(
+                                                                Brush.verticalGradient(
+                                                                    if (selected) {
+                                                                        listOf(
+                                                                            Color(0xFF2F6BD0),
+                                                                            Color(0xFF19428A)
+                                                                        )
+                                                                    } else {
+                                                                        listOf(
+                                                                            Color(0xFF1C2C45),
+                                                                            Color(0xFF111C2E)
+                                                                        )
+                                                                    }
+                                                                )
+                                                            ),
+                                                        contentAlignment = Alignment.Center
+                                                    ) {
                                                         Icon(
                                                             dest.icon,
                                                             contentDescription = null,
-                                                            tint = if (selected) Color.White else badgeTint,
+                                                            tint = if (selected) Color(0xFFF2F7FF) else Color(0xFF7FA9DE),
                                                             modifier = Modifier.size(17.dp)
                                                         )
                                                     }
@@ -499,21 +573,21 @@ fun MoonVmWorkstation(
                                                     style = MaterialTheme.typography.bodyMedium.copy(
                                                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
                                                     ),
-                                                    color = if (selected) Color(0xFFF5F7FA) else Color(0xFFD5DEE9),
+                                                    color = if (selected) Color(0xFFF1F6FC) else Color(0xFFC2D0E2),
                                                     modifier = Modifier.weight(1f)
                                                 )
                                                 Icon(
                                                     Icons.AutoMirrored.Rounded.KeyboardArrowRight,
                                                     contentDescription = null,
-                                                    tint = if (selected) LuminousCyan else Color(0xFF5D6C82),
-                                                    modifier = Modifier.size(18.dp)
+                                                    tint = if (selected) Color(0xFF8AB8FF) else Color(0xFF4C5E78),
+                                                    modifier = Modifier.size(17.dp)
                                                 )
                                             }
                                         }
                                         if (iIdx < items.lastIndex && !selected) {
                                             HorizontalDivider(
-                                                color = Color.White.copy(alpha = 0.05f),
-                                                modifier = Modifier.padding(start = 52.dp, end = 10.dp)
+                                                color = Color(0xFF6EA3F2).copy(alpha = 0.06f),
+                                                modifier = Modifier.padding(start = 54.dp, end = 10.dp)
                                             )
                                         }
                                     }

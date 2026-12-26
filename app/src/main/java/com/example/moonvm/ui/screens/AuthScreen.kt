@@ -816,11 +816,6 @@ private fun LocalAccountFormScreen(
                                         captchaResponse = it
                                         errMsg = null
                                     },
-                                    onSelectKind = { kind ->
-                                        captcha = CaptchaEngine.generate(kind)
-                                        captchaResponse = CaptchaResponse()
-                                        errMsg = null
-                                    },
                                     onRefresh = {
                                         captcha = CaptchaEngine.generate(CaptchaEngine.nextDifferentKind(captcha.kind))
                                         captchaResponse = CaptchaResponse()
@@ -952,14 +947,18 @@ private fun LocalAccountFormScreen(
                                 onClick = {
                                     val check = CaptchaEngine.verify(captcha, captchaResponse)
                                     if (!check.passed) {
-                                        failedAttempts += 1
                                         errMsg = check.error
-                                        if (failedAttempts >= CaptchaEngine.MAX_ATTEMPTS_BEFORE_ROTATE) {
-                                            failedAttempts = 0
-                                            cooldownSeconds = CaptchaEngine.COOLDOWN_SECONDS
+                                        if (check.expired) {
                                             captcha = CaptchaEngine.generate(CaptchaEngine.nextDifferentKind(captcha.kind))
                                         } else {
-                                            captcha = CaptchaEngine.generate(captcha.kind)
+                                            failedAttempts += 1
+                                            if (failedAttempts >= CaptchaEngine.MAX_ATTEMPTS_BEFORE_ROTATE) {
+                                                failedAttempts = 0
+                                                cooldownSeconds = CaptchaEngine.COOLDOWN_SECONDS
+                                                captcha = CaptchaEngine.generate(CaptchaEngine.nextDifferentKind(captcha.kind))
+                                            } else {
+                                                captcha = CaptchaEngine.generate(CaptchaEngine.nextDifferentKind(captcha.kind))
+                                            }
                                         }
                                         captchaResponse = CaptchaResponse()
                                         return@Button
@@ -1186,11 +1185,6 @@ fun AppEmailAuthDialog(
                         cooldownSeconds = cooldownSeconds,
                         failedAttempts = failedAttempts,
                         onResponseChange = { captchaResponse = it; errMsg = null },
-                        onSelectKind = { kind ->
-                            captcha = CaptchaEngine.generate(kind)
-                            captchaResponse = CaptchaResponse()
-                            errMsg = null
-                        },
                         onRefresh = {
                             captcha = CaptchaEngine.generate(CaptchaEngine.nextDifferentKind(captcha.kind))
                             captchaResponse = CaptchaResponse()
@@ -1292,14 +1286,16 @@ fun AppEmailAuthDialog(
                     if (isRegisterMode && registerStep == 2) {
                         val check = CaptchaEngine.verify(captcha, captchaResponse)
                         if (!check.passed) {
-                            failedAttempts += 1
                             errMsg = check.error
-                            if (failedAttempts >= CaptchaEngine.MAX_ATTEMPTS_BEFORE_ROTATE) {
-                                failedAttempts = 0
-                                cooldownSeconds = CaptchaEngine.COOLDOWN_SECONDS
+                            if (check.expired) {
                                 captcha = CaptchaEngine.generate(CaptchaEngine.nextDifferentKind(captcha.kind))
                             } else {
-                                captcha = CaptchaEngine.generate(captcha.kind)
+                                failedAttempts += 1
+                                if (failedAttempts >= CaptchaEngine.MAX_ATTEMPTS_BEFORE_ROTATE) {
+                                    failedAttempts = 0
+                                    cooldownSeconds = CaptchaEngine.COOLDOWN_SECONDS
+                                }
+                                captcha = CaptchaEngine.generate(CaptchaEngine.nextDifferentKind(captcha.kind))
                             }
                             captchaResponse = CaptchaResponse()
                             return@Button

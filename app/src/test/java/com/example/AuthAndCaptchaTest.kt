@@ -40,7 +40,9 @@ class AuthAndCaptchaTest {
     }
 
     @Test
-    fun captchaEngine_generatesAllFourKindsAndRotates() {
+    fun captchaEngine_hasNoPuzzleAndRotatesAllFourHardKinds() {
+        assertEquals(4, CaptchaKind.entries.size)
+        assertFalse(CaptchaKind.entries.any { it.name.contains("PUZZLE") || it.name.contains("SLIDER") })
         CaptchaKind.entries.forEach { kind ->
             val challenge = CaptchaEngine.generate(kind, nowMs = 1000L)
             assertEquals(kind, challenge.kind)
@@ -49,15 +51,24 @@ class AuthAndCaptchaTest {
     }
 
     @Test
-    fun captchaEngine_rejectsInstantBotSubmission() {
+    fun captchaEngine_rejectsInstantBotAndExpiredSubmissions() {
         val challenge = CaptchaEngine.generate(CaptchaKind.DISTORTED_TEXT, nowMs = 5000L) as CaptchaChallenge.DistortedText
+        assertEquals(CaptchaEngine.TEXT_LENGTH, challenge.code.length)
         val fastResult = CaptchaEngine.verify(
             challenge = challenge,
             response = CaptchaResponse(textInput = challenge.code),
             nowMs = 5000L + CaptchaEngine.MIN_HUMAN_INTERACTION_MS - 1L
         )
         assertFalse(fastResult.passed)
-        assertNotNull(fastResult.error)
+        assertFalse(fastResult.expired)
+
+        val expiredResult = CaptchaEngine.verify(
+            challenge = challenge,
+            response = CaptchaResponse(textInput = challenge.code),
+            nowMs = 5000L + CaptchaEngine.MAX_CHALLENGE_AGE_MS + 1L
+        )
+        assertFalse(expiredResult.passed)
+        assertTrue(expiredResult.expired)
     }
 
     @Test
@@ -67,14 +78,14 @@ class AuthAndCaptchaTest {
             CaptchaEngine.verify(
                 challenge,
                 CaptchaResponse(textInput = challenge.code.lowercase()),
-                nowMs = 2500L
+                nowMs = 4500L
             ).passed
         )
         assertFalse(
             CaptchaEngine.verify(
                 challenge,
-                CaptchaResponse(textInput = "WRONG1"),
-                nowMs = 2500L
+                CaptchaResponse(textInput = "WRONG12"),
+                nowMs = 4500L
             ).passed
         )
     }
@@ -86,89 +97,85 @@ class AuthAndCaptchaTest {
             CaptchaEngine.verify(
                 challenge,
                 CaptchaResponse(textInput = challenge.answer.toString()),
-                nowMs = 2500L
+                nowMs = 4500L
             ).passed
         )
         assertFalse(
             CaptchaEngine.verify(
                 challenge,
                 CaptchaResponse(textInput = (challenge.answer + 1).toString()),
-                nowMs = 2500L
+                nowMs = 4500L
             ).passed
         )
         assertFalse(
             CaptchaEngine.verify(
                 challenge,
                 CaptchaResponse(textInput = "abc"),
-                nowMs = 2500L
+                nowMs = 4500L
             ).passed
         )
     }
 
     @Test
-    fun captchaEngine_sliderPuzzleBlocksTeleportAndAcceptsHumanDrag() {
-        val challenge = CaptchaEngine.generate(CaptchaKind.SLIDER_PUZZLE, nowMs = 1000L) as CaptchaChallenge.SliderPuzzle
-        // Teleport (1 sample, 0ms) must fail even at exact target
-        assertFalse(
-            CaptchaEngine.verify(
-                challenge,
-                CaptchaResponse(
-                    sliderFraction = challenge.targetFraction,
-                    sliderDragSamples = 1,
-                    sliderDragDurationMs = 0L
-                ),
-                nowMs = 2500L
-            ).passed
-        )
-        // Too far from target must fail
-        assertFalse(
-            CaptchaEngine.verify(
-                challenge,
-                CaptchaResponse(
-                    sliderFraction = challenge.targetFraction - 0.20f,
-                    sliderDragSamples = 10,
-                    sliderDragDurationMs = 450L
-                ),
-                nowMs = 2500L
-            ).passed
-        )
-        // Smooth human drag within tolerance passes
-        assertTrue(
-            CaptchaEngine.verify(
-                challenge,
-                CaptchaResponse(
-                    sliderFraction = challenge.targetFraction + 0.02f,
-                    sliderDragSamples = 8,
-                    sliderDragDurationMs = 380L
-                ),
-                nowMs = 2500L
-            ).passed
-        )
-    }
-
-    @Test
-    fun captchaEngine_oddIconVerification() {
+    fun captchaEngine_oddIconMatrixVerification() {
         val challenge = CaptchaEngine.generate(CaptchaKind.ODD_ICON, nowMs = 1000L) as CaptchaChallenge.OddIcon
+        assertEquals(CaptchaEngine.ODD_GRID_SIZE, challenge.tileJitters.size)
+        assertTrue(challenge.oddTilePosition in 0 until CaptchaEngine.ODD_GRID_SIZE)
         assertTrue(
             CaptchaEngine.verify(
                 challenge,
                 CaptchaResponse(selectedTileIndex = challenge.oddTilePosition),
-                nowMs = 2000L
+                nowMs = 4000L
             ).passed
         )
-        val wrongPos = (challenge.oddTilePosition + 1) % 9
+        val wrongPos = (challenge.oddTilePosition + 1) % CaptchaEngine.ODD_GRID_SIZE
         assertFalse(
             CaptchaEngine.verify(
                 challenge,
                 CaptchaResponse(selectedTileIndex = wrongPos),
-                nowMs = 2000L
+                nowMs = 4000L
             ).passed
         )
+    }
+
+    @Test
+    fun captchaEngine_sequenceTapBlocksFastBotAndWrongOrder() {
+        val challenge = CaptchaEngine.generate(CaptchaKind.SEQUENCE_TAP, nowMs = 1000L) as CaptchaChallenge.SequenceTap
+        assertEquals(CaptchaEngine.SEQ_GRID_SIZE, challenge.tileGlyphIds.size)
+        assertEquals(3, challenge.targetOrderIndices.size)
+        assertEquals(3, challenge.targetOrderIndices.toSet().size)
+
+        // Rapid bot taps (< MIN_SEQ_GAP_MS) rejected even when order is exact
         assertFalse(
             CaptchaEngine.verify(
                 challenge,
-                CaptchaResponse(selectedTileIndex = -1),
-                nowMs = 2000L
+                CaptchaResponse(
+                    sequenceIndices = challenge.targetOrderIndices,
+                    sequenceTapTimestampsMs = listOf(2000L, 2020L, 2040L)
+                ),
+                nowMs = 4000L
+            ).passed
+        )
+        // Wrong order rejected
+        assertFalse(
+            CaptchaEngine.verify(
+                challenge,
+                CaptchaResponse(
+                    sequenceIndices = challenge.targetOrderIndices.reversed(),
+                    sequenceTapTimestampsMs = listOf(2000L, 2500L, 3000L)
+                ),
+                nowMs = 4000L
+            ).passed
+        )
+        // Exact order with natural timing passes
+        assertTrue(
+            CaptchaEngine.verify(
+                challenge,
+                CaptchaResponse(
+                    sequenceIndices = challenge.targetOrderIndices,
+                    sequenceTapTimestampsMs = listOf(2000L, 2450L, 2950L)
+                ),
+                nowMs = 4000L
             ).passed
         )
     }
