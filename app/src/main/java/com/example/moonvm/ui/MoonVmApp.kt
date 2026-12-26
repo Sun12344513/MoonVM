@@ -45,10 +45,12 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.Album
 import androidx.compose.material.icons.outlined.Article
 import androidx.compose.material.icons.outlined.AutoFixHigh
 import androidx.compose.material.icons.outlined.AutoMode
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.Computer
 import androidx.compose.material.icons.outlined.Dashboard
@@ -95,6 +97,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -133,6 +136,7 @@ import com.example.moonvm.ui.screens.VmDetailsScreen
 import com.example.moonvm.ui.screens.VmManagerScreen
 import com.example.moonvm.ui.screens.WelcomeInitScreen
 import com.example.moonvm.viewmodel.MoonVmViewModel
+import com.example.ui.theme.ElectricBlue
 import com.example.ui.theme.ElectricBlueContainer
 import com.example.ui.theme.GlassBorder
 import com.example.ui.theme.LuminousCyan
@@ -316,42 +320,207 @@ fun MoonVmWorkstation(
 
         ModalNavigationDrawer(
             drawerState = drawerState,
-            gesturesEnabled = !inFullscreenDesktop,
+            // Only allow gestures while open (prevents accidental edge-swipe opening); use top-left menu button to open.
+            gesturesEnabled = drawerState.isOpen && !inFullscreenDesktop,
+            scrimColor = Color.Black.copy(alpha = 0.56f),
             drawerContent = {
                 ModalDrawerSheet(
-                    drawerContainerColor = SlateSurface,
-                    drawerContentColor = MaterialTheme.colorScheme.onBackground
+                    drawerShape = RoundedCornerShape(topEnd = 30.dp, bottomEnd = 30.dp),
+                    drawerContainerColor = Color(0xFF101621).copy(alpha = 0.96f),
+                    drawerContentColor = MaterialTheme.colorScheme.onBackground,
+                    drawerTonalElevation = 18.dp,
+                    modifier = Modifier.width(304.dp)
                 ) {
+                    val destByRoute = remember { MOONVM_DESTINATIONS.associateBy { it.route } }
+                    val drawerSections = remember {
+                        listOf(
+                            "WORKSPACE" to listOf("dashboard", "vms", "deploy", "desktop", "ssh", "files"),
+                            "INFRASTRUCTURE" to listOf("auto_setup", "os_library", "storage", "iso", "snapshots", "network"),
+                            "SYSTEM" to listOf("automation", "diagnostics", "errors", "logs", "settings")
+                        )
+                    }
+                    val badgeColors = remember {
+                        mapOf(
+                            "dashboard" to Color(0xFF0A84FF),
+                            "vms" to Color(0xFF5E5CE6),
+                            "deploy" to Color(0xFF30D158),
+                            "desktop" to Color(0xFF64D2FF),
+                            "ssh" to Color(0xFFFF9F0A),
+                            "files" to Color(0xFF0A84FF),
+                            "auto_setup" to Color(0xFFBF5AF2),
+                            "os_library" to Color(0xFF5AC8FA),
+                            "storage" to Color(0xFF8E8E93),
+                            "iso" to Color(0xFFFF375F),
+                            "snapshots" to Color(0xFF32ADE6),
+                            "network" to Color(0xFF30D158),
+                            "automation" to Color(0xFFFF9F0A),
+                            "diagnostics" to Color(0xFF30D158),
+                            "errors" to Color(0xFFFF453A),
+                            "logs" to Color(0xFF63E6FF),
+                            "settings" to Color(0xFF8E8E93)
+                        )
+                    }
+
                     Column(
                         modifier = Modifier
                             .fillMaxHeight()
-                            .width(268.dp)
-                            .verticalScroll(rememberScrollState())
-                            .padding(vertical = 16.dp, horizontal = 12.dp)
-                    ) {
-                        Text("MOONVM", style = MaterialTheme.typography.headlineMedium, color = LuminousCyan)
-                        Text("Your Virtual Computer, Everywhere.", style = MaterialTheme.typography.bodySmall, color = TextMuted)
-                        Spacer(Modifier.height(14.dp))
-                        HorizontalDivider(color = GlassBorder)
-                        Spacer(Modifier.height(10.dp))
-                        MOONVM_DESTINATIONS.forEach { dest ->
-                            NavigationDrawerItem(
-                                label = { Text(dest.label) },
-                                selected = currentRoute == dest.route,
-                                icon = { Icon(dest.icon, contentDescription = null) },
-                                onClick = {
-                                    currentRoute = dest.route
-                                    scope.launch { drawerState.close() }
-                                },
-                                colors = NavigationDrawerItemDefaults.colors(
-                                    selectedContainerColor = ElectricBlueContainer,
-                                    selectedIconColor = LuminousCyan,
-                                    selectedTextColor = MaterialTheme.colorScheme.onBackground,
-                                    unselectedContainerColor = Color.Transparent
-                                ),
-                                modifier = Modifier.padding(vertical = 2.dp)
+                            .background(
+                                Brush.verticalGradient(
+                                    listOf(
+                                        Color(0xFF172133).copy(alpha = 0.72f),
+                                        Color(0xFF0D131E).copy(alpha = 0.96f)
+                                    )
+                                )
                             )
+                            .windowInsetsPadding(WindowInsets.statusBars)
+                            .windowInsetsPadding(WindowInsets.navigationBars)
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = 14.dp, vertical = 14.dp)
+                    ) {
+                        // Apple-style Sidebar Header
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = ElectricBlue.copy(alpha = 0.20f),
+                                    border = BorderStroke(1.dp, LuminousCyan.copy(alpha = 0.45f)),
+                                    modifier = Modifier.size(42.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            Icons.Outlined.Computer,
+                                            contentDescription = null,
+                                            tint = LuminousCyan,
+                                            modifier = Modifier.size(22.dp)
+                                        )
+                                    }
+                                }
+                                Column {
+                                    Text(
+                                        "MoonVM",
+                                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                                        color = Color(0xFFF5F7FA)
+                                    )
+                                    Text(
+                                        text = if (userName.isNotBlank()) userName else "Workstation",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color(0xFF98A6B8)
+                                    )
+                                }
+                            }
+                            IconButton(
+                                onClick = { scope.launch { drawerState.close() } }
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = Color.White.copy(alpha = 0.08f),
+                                    modifier = Modifier.size(32.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            Icons.Outlined.Close,
+                                            contentDescription = "Close navigation menu",
+                                            tint = Color(0xFFD0D9E6),
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                            }
                         }
+
+                        Spacer(Modifier.height(16.dp))
+
+                        drawerSections.forEachIndexed { sIdx, (title, routes) ->
+                            Text(
+                                text = title,
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = Color(0xFF7B8BA1),
+                                modifier = Modifier.padding(start = 10.dp, bottom = 6.dp, top = if (sIdx == 0) 0.dp else 14.dp)
+                            )
+                            Surface(
+                                shape = RoundedCornerShape(20.dp),
+                                color = Color(0xFF161F2E).copy(alpha = 0.72f),
+                                border = BorderStroke(
+                                    0.75.dp,
+                                    Brush.verticalGradient(
+                                        listOf(Color.White.copy(alpha = 0.16f), Color.White.copy(alpha = 0.04f))
+                                    )
+                                ),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.padding(vertical = 4.dp, horizontal = 4.dp)) {
+                                    val items = routes.mapNotNull { destByRoute[it] }
+                                    items.forEachIndexed { iIdx, dest ->
+                                        val selected = currentRoute == dest.route
+                                        val badgeTint = badgeColors[dest.route] ?: ElectricBlue
+                                        Surface(
+                                            shape = RoundedCornerShape(15.dp),
+                                            color = if (selected) ElectricBlue.copy(alpha = 0.22f) else Color.Transparent,
+                                            border = if (selected) BorderStroke(0.75.dp, LuminousCyan.copy(alpha = 0.45f)) else null,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(48.dp)
+                                                .clip(RoundedCornerShape(15.dp))
+                                                .clickable {
+                                                    currentRoute = dest.route
+                                                    scope.launch { drawerState.close() }
+                                                }
+                                        ) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxSize()
+                                                    .padding(horizontal = 10.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                            ) {
+                                                Surface(
+                                                    shape = RoundedCornerShape(9.dp),
+                                                    color = badgeTint.copy(alpha = if (selected) 0.95f else 0.20f),
+                                                    modifier = Modifier.size(30.dp)
+                                                ) {
+                                                    Box(contentAlignment = Alignment.Center) {
+                                                        Icon(
+                                                            dest.icon,
+                                                            contentDescription = null,
+                                                            tint = if (selected) Color.White else badgeTint,
+                                                            modifier = Modifier.size(17.dp)
+                                                        )
+                                                    }
+                                                }
+                                                Text(
+                                                    text = dest.label,
+                                                    style = MaterialTheme.typography.bodyMedium.copy(
+                                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+                                                    ),
+                                                    color = if (selected) Color(0xFFF5F7FA) else Color(0xFFD5DEE9),
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                Icon(
+                                                    Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                                    contentDescription = null,
+                                                    tint = if (selected) LuminousCyan else Color(0xFF5D6C82),
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            }
+                                        }
+                                        if (iIdx < items.lastIndex && !selected) {
+                                            HorizontalDivider(
+                                                color = Color.White.copy(alpha = 0.05f),
+                                                modifier = Modifier.padding(start = 52.dp, end = 10.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(10.dp))
                     }
                 }
             }

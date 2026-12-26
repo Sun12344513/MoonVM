@@ -571,6 +571,14 @@ function writeNoCloudIso9660(outIso, filesMap) {
 function createNoCloudSeedIso(outIso, seedDir, filesMap, logWarn = () => {}, logInfo = () => {}) {
   fs.mkdirSync(path.dirname(outIso), { recursive: true });
   fs.rmSync(outIso, { force: true });
+  // Prefer built-in pure-JS ISO-9660 + Rock Ridge writer (zero Termux xorriso failures, <5ms)
+  try {
+    writeNoCloudIso9660(outIso, filesMap);
+    logInfo(`Built cloud-init seed ISO (${path.basename(outIso)}) via built-in ISO-9660 writer.`);
+    return outIso;
+  } catch (err) {
+    logWarn(`Built-in ISO writer failed (${err.message}); falling back to xorriso.`);
+  }
   const isoTool = whichBinary('xorriso') || whichBinary('genisoimage') || whichBinary('mkisofs') || null;
   if (isoTool) {
     const isXorriso = path.basename(isoTool) === 'xorriso';
@@ -578,7 +586,6 @@ function createNoCloudSeedIso(outIso, seedDir, filesMap, logWarn = () => {}, log
       ? [
           ['-as', 'mkisofs', '-o', outIso, '-V', 'cidata', '-R', '-J', seedDir],
           ['-as', 'mkisofs', '-o', outIso, '-V', 'cidata', '-R', seedDir],
-          ['-outdev', outIso, '-volid', 'cidata', '-joliet', 'off', '-rockridge', 'on', '-map', seedDir, '/'],
         ]
       : [
           ['-output', outIso, '-volid', 'cidata', '-joliet', '-rock', seedDir],
@@ -594,10 +601,7 @@ function createNoCloudSeedIso(outIso, seedDir, filesMap, logWarn = () => {}, log
       logWarn(`${path.basename(isoTool)} attempt failed (${stderrSnippet || 'exit ' + res.status})`);
     }
   }
-  // Built-in pure-JS ISO-9660 + Rock Ridge fallback — zero external dependency!
-  writeNoCloudIso9660(outIso, filesMap);
-  logInfo(`Built cloud-init seed ISO (${path.basename(outIso)}) via built-in ISO-9660 writer.`);
-  return outIso;
+  throw new Error('Failed to build cloud-init seed ISO.');
 }
 
 function sendQmpCommand(port, executeCmd) {
@@ -1180,7 +1184,7 @@ function buildQemuArgs(vm) {
   args.push('-nic', `user,model=virtio-net-pci${fwd}`);
 
   if (vm.headless) {
-    args.push('-display', 'none', '-nographic');
+    args.push('-nographic', '-serial', 'mon:stdio');
   } else {
     const displayNum = Math.max(0, Number(vm.vncPort) - 5900);
     args.push('-vnc', `127.0.0.1:${displayNum}`);
@@ -1334,7 +1338,7 @@ const server = http.createServer(async (req, res) => {
 
   try {
     if (req.method === 'GET' && p === '/api/health') {
-      return sendJson(res, 200, { ok: true, server: 'moonvm-automation', version: '2.3.0', tokenRequired: true });
+      return sendJson(res, 200, { ok: true, server: 'moonvm-automation', version: '2.4.0', tokenRequired: true });
     }
 
     if (req.method === 'GET' && p === '/api/system') {
@@ -1944,26 +1948,23 @@ const server = http.createServer(async (req, res) => {
       const userData = [
         '#cloud-config',
         'disable_root: false',
+        'disable_root_opts: ""',
         'ssh_pwauth: false',
-        'users:',
-        '  - name: root',
-        '    ssh_authorized_keys:',
-        `      - "${pubKey.replace(/"/g, '')}"`,
-        'package_update: true',
-        'packages:',
-        '  - docker.io',
-        '  - git',
-        '  - curl',
-        '  - ca-certificates',
-        '  - nodejs',
-        '  - npm',
-        '  - python3',
-        '  - python3-pip',
+        'package_update: false',
+        'package_upgrade: false',
+        'ssh_authorized_keys:',
+        `  - "${pubKey.replace(/"/g, '')}"`,
+        'write_files:',
+        '  - path: /etc/ssh/sshd_config.d/99-moonvm-root.conf',
+        '    permissions: "0644"',
+        '    content: |',
+        '      PermitRootLogin prohibit-password',
+        '      PubkeyAuthentication yes',
         'runcmd:',
-        '  - [ /bin/bash, -lc, "systemctl enable --now docker || service docker start || true" ]',
-        '  - [ /bin/bash, -lc, "if ! command -v docker-compose >/dev/null 2>&1; then apt-get install -y docker-compose-v2 || apt-get install -y docker-compose || true; fi" ]',
-        '  - [ /bin/bash, -lc, "ARCH=$(uname -m); CF_ARCH=arm64; [ \"$ARCH\" = \"x86_64\" ] && CF_ARCH=amd64; if ! command -v cloudflared >/dev/null 2>&1; then curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${CF_ARCH} -o /usr/local/bin/cloudflared && chmod +x /usr/local/bin/cloudflared || true; fi" ]',
-        '  - [ /bin/bash, -lc, "mkdir -p /root/deploys && echo READY > /var/lib/moonvm-deploy-ready" ]',
+        '  - [ /bin/bash, -lc, "mkdir -p /root/.ssh /root/deploys && chmod 700 /root/.ssh" ]',
+        `  - [ /bin/bash, -lc, "printf '%s\\n' '${pubKey.replace(/'/g, "'\\''")}' >> /root/.ssh/authorized_keys && sort -u -o /root/.ssh/authorized_keys /root/.ssh/authorized_keys && chmod 600 /root/.ssh/authorized_keys" ]`,
+        '  - [ /bin/bash, -lc, "systemctl reload ssh || service ssh reload || systemctl restart ssh || true" ]',
+        '  - [ /bin/bash, -lc, "echo READY > /var/lib/moonvm-ssh-ready" ]',
       ].join('\n') + '\n';
       fs.writeFileSync(path.join(seedDir, 'meta-data'), metaData, 'utf8');
       fs.writeFileSync(path.join(seedDir, 'user-data'), userData, 'utf8');
@@ -2082,6 +2083,22 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
+    function probeHttpStatus(url, timeoutMs = 6000) {
+      return new Promise((resolve) => {
+        try {
+          const client = url.startsWith('https://') ? https : http;
+          const req = client.get(url, { timeout: timeoutMs }, (res) => {
+            res.resume();
+            resolve(res.statusCode || 0);
+          });
+          req.on('timeout', () => { req.destroy(); resolve(0); });
+          req.on('error', () => resolve(0));
+        } catch {
+          resolve(0);
+        }
+      });
+    }
+
     function spawnVmSshForward(dep, vm, port) {
       const sshBin = whichBinary('ssh');
       const { priv } = getDeploySshKeyPaths();
@@ -2091,14 +2108,30 @@ const server = http.createServer(async (req, res) => {
         '-o', 'StrictHostKeyChecking=no',
         '-o', 'UserKnownHostsFile=/dev/null',
         '-o', 'ExitOnForwardFailure=yes',
-        '-o', 'ServerAliveInterval=30',
+        '-o', 'ServerAliveInterval=20',
+        '-o', 'ServerAliveCountMax=3',
         '-N',
         '-L', `0.0.0.0:${port}:127.0.0.1:${port}`,
         '-p', String(vm.sshForwardPort),
         'root@127.0.0.1',
       ];
       const fwd = spawn(sshBin, args, { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
-      fwd.stderr.on('data', (d) => appendDeployLog(dep, `[fwd:${port}] ${d.toString().trim()}`, 'TUNNEL', 'WARN'));
+      fwd.stderr.on('data', (d) => {
+        const msg = d.toString().trim();
+        if (msg) appendDeployLog(dep, `[fwd:${port}] ${msg}`, 'TUNNEL', 'WARN');
+      });
+      fwd.on('close', (code) => {
+        const entry = runningDeploys.get(dep.id);
+        if (dep.status === 'RUNNING' && entry && entry.app === fwd && vm.pid && isPidAlive(vm.pid)) {
+          appendDeployLog(dep, `[fwd:${port}] SSH forward exited (${code}); auto-reconnecting to prevent 502...`, 'TUNNEL', 'WARN');
+          setTimeout(() => {
+            const cur = runningDeploys.get(dep.id);
+            if (dep.status === 'RUNNING' && cur && cur.app === fwd && vm.pid && isPidAlive(vm.pid)) {
+              cur.app = spawnVmSshForward(dep, vm, port);
+            }
+          }, 2000);
+        }
+      });
       fwd.unref();
       return fwd;
     }
@@ -2198,30 +2231,67 @@ const server = http.createServer(async (req, res) => {
         broadcast({ type: 'vm', vm });
       }
 
+      // Rebuild lightweight seed ISO if VM was created by an older server version or never succeeded SSH
+      if (vm && !vm.deploySeedV24) {
+        appendDeployLog(dep, 'Updating Debian 12 seed ISO for fast root SSH boot (v2.4)...', 'SYSTEM', 'INFO');
+        if (vm.pid && isPidAlive(vm.pid)) {
+          try { process.kill(vm.pid, 'SIGTERM'); } catch { /* ignore */ }
+          await new Promise((r) => setTimeout(r, 1000));
+          vm.pid = null;
+        }
+        vm.seedIsoPath = buildDeployRootSeedIso('vm_deploy_root', pubKey, dep);
+        vm.deploySeedV24 = true;
+        saveState();
+      }
+
       if (!vm.pid || !isPidAlive(vm.pid)) {
         appendDeployLog(dep, `Booting real Debian 12 root VM (${vm.ramMb} MB RAM, SSH :${vm.sshForwardPort})...`, 'SYSTEM', 'INFO');
         await startVm(vm);
       }
 
-      // Step 4: Wait for SSH & Docker ready inside VM
+      // Step 4: Wait for SSH with live boot progress & fast crash detection
       appendDeployLog(dep, `Waiting for root SSH on 127.0.0.1:${vm.sshForwardPort}...`, 'SYSTEM', 'INFO');
+      const bootStart = Date.now();
+      let lastLogLine = '';
       let sshReady = false;
-      for (let i = 0; i < 48; i++) {
+      for (let i = 0; i < 45; i++) {
+        if (!vm.pid || !isPidAlive(vm.pid)) {
+          const logTail = vm.logFile && fs.existsSync(vm.logFile) ? fs.readFileSync(vm.logFile, 'utf8').slice(-400).trim() : '';
+          throw new Error(`QEMU Debian 12 VM exited unexpectedly during boot. ${logTail}`);
+        }
         try {
           await runVmSshScript(vm, 'id -u', null, 'SYSTEM');
           sshReady = true;
           break;
         } catch {
-          await new Promise((r) => setTimeout(r, 5000));
+          const elapsed = Math.round((Date.now() - bootStart) / 1000);
+          if (i > 0 && i % 3 === 0) {
+            let tailHint = '';
+            try {
+              if (vm.logFile && fs.existsSync(vm.logFile)) {
+                const lines = fs.readFileSync(vm.logFile, 'utf8').replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+                const latest = lines[lines.length - 1] || '';
+                if (latest && latest !== lastLogLine) {
+                  lastLogLine = latest;
+                  tailHint = ` | console: ${latest.slice(0, 90)}`;
+                }
+              }
+            } catch { /* ignore */ }
+            appendDeployLog(dep, `Still booting Debian 12 VM (${elapsed}s elapsed)...${tailHint}`, 'SYSTEM', 'INFO');
+          }
+          await new Promise((r) => setTimeout(r, 3000));
         }
       }
       if (!sshReady) {
-        throw new Error(`Timed out waiting for root SSH in Debian 12 VM (check ~/MoonVM/logs/vm_deploy_root.log).`);
+        const logTail = vm.logFile && fs.existsSync(vm.logFile)
+          ? fs.readFileSync(vm.logFile, 'utf8').replace(/\x1b\[[0-9;]*[a-zA-Z]/g, '').slice(-350).trim()
+          : '';
+        throw new Error(`Timed out waiting for root SSH in Debian 12 VM (check ~/MoonVM/logs/vm_deploy_root.log). ${logTail}`);
       }
       appendDeployLog(dep, 'Connected to real root Debian 12 VM! Checking Docker daemon...', 'SYSTEM', 'INFO');
       await runVmSshScript(
         vm,
-        'if ! command -v docker >/dev/null 2>&1; then apt-get update -y && DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io git curl ca-certificates; fi; service docker start || systemctl start docker || true; docker --version',
+        'if ! command -v docker >/dev/null 2>&1; then apt-get update -y && DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io git curl ca-certificates; fi; if ! command -v docker-compose >/dev/null 2>&1; then DEBIAN_FRONTEND=noninteractive apt-get install -y docker-compose-v2 || DEBIAN_FRONTEND=noninteractive apt-get install -y docker-compose || true; fi; service docker start || systemctl start docker || true; docker --version',
         dep,
         'SYSTEM'
       );
@@ -2264,15 +2334,46 @@ const server = http.createServer(async (req, res) => {
       const mode = dep.tunnelMode;
       const redact = (s) => (cfToken ? String(s).replaceAll(cfToken, '[REDACTED]') : String(s));
       if (mode === 'TRY_CLOUDFLARE') {
+        let verifiedUrl = '';
+        const verifyLiveTunnel = async (url) => {
+          if (verifiedUrl === url) return;
+          verifiedUrl = url;
+          await new Promise((r) => setTimeout(r, 2500));
+          let code = await probeHttpStatus(url, 10000);
+          if (code >= 200 && code < 500) {
+            appendDeployLog(dep, `[OK] TryCloudflare verified live (HTTP ${code}): ${url}`, 'TUNNEL', 'INFO');
+            return;
+          }
+          if (code === 502 || code === 530 || code === 0) {
+            const localCode = await probeHttpStatus(`http://127.0.0.1:${port}`, 5000);
+            appendDeployLog(dep, `[WARN] TryCloudflare returned HTTP ${code || 'ERR'} (local 127.0.0.1:${port} HTTP=${localCode || 'REFUSED'}). Re-checking...`, 'TUNNEL', 'WARN');
+            if (localCode === 0 && vm && vm.pid && isPidAlive(vm.pid)) {
+              const cur = runningDeploys.get(dep.id);
+              if (cur) {
+                try { cur.app?.kill?.('SIGTERM'); } catch { /* ignore */ }
+                cur.app = spawnVmSshForward(dep, vm, port);
+                appendDeployLog(dep, `Restarted SSH forward for :${port} to clear 502 Bad Gateway.`, 'TUNNEL', 'INFO');
+              }
+            }
+            await new Promise((r) => setTimeout(r, 5000));
+            code = await probeHttpStatus(url, 10000);
+            if (code >= 200 && code < 500) {
+              appendDeployLog(dep, `[OK] TryCloudflare recovered (HTTP ${code}): ${url}`, 'TUNNEL', 'INFO');
+            } else {
+              appendDeployLog(dep, `[WARN] TryCloudflare still returned HTTP ${code || 'ERR'}. Check app logs & port :${port} (Docker containers needing /dev/kvm cannot boot nested Windows under TCG).`, 'TUNNEL', 'WARN');
+            }
+          }
+        };
         const scanUrl = (d) => {
           const s = d.toString();
           const m = s.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/i);
           if (m && dep.publicUrl !== m[0]) {
             dep.publicUrl = m[0];
             dep.tunnelStatus = 'RUNNING';
-            appendDeployLog(dep, `[OK] TryCloudflare live URL: ${m[0]}`, 'TUNNEL', 'INFO');
+            appendDeployLog(dep, `[OK] TryCloudflare URL assigned: ${m[0]} — verifying HTTP...`, 'TUNNEL', 'INFO');
             saveState();
             broadcast({ type: 'deploy', deploy: dep });
+            verifyLiveTunnel(m[0]).catch(() => {});
           }
           appendDeployLog(dep, s, 'TUNNEL', 'INFO');
         };
@@ -2397,9 +2498,18 @@ const server = http.createServer(async (req, res) => {
           await runVmSshScript(vm, `cd '${vmDir}' && (docker compose up -d --build || docker-compose up -d --build)`, dep, 'BUILD');
         } else {
           appendDeployLog(dep, `[VM root] $ docker build -t ${tag} .`, 'BUILD', 'INFO');
-          await runVmSshScript(vm, `cd '${vmDir}' && docker build -t '${tag}' . && (docker rm -f '${tag}' 2>/dev/null || true) && docker run -d --name '${tag}' -p ${port}:${port} -e PORT=${port} '${tag}'`, dep, 'BUILD');
+          await runVmSshScript(vm, `cd '${vmDir}' && docker build -t '${tag}' . && (docker rm -f '${tag}' 2>/dev/null || true) && docker run -d --restart unless-stopped --name '${tag}' -p ${port}:${port} -e PORT=${port} '${tag}'`, dep, 'BUILD');
         }
-        // Detect actual published web port inside VM (e.g. 6080 for noVNC, 3000, 8080, etc.)
+        // Check container health immediately (catch exited/crashed containers and /dev/kvm errors honestly)
+        try {
+          const psAll = await runVmSshScript(vm, `docker ps -a --format '{{.Names}} | {{.Status}} | {{.Ports}}'`, null, 'BUILD');
+          if (psAll.trim()) appendDeployLog(dep, `Containers:\n${psAll.trim()}`, 'RUNTIME', 'INFO');
+          const logsTail = await runVmSshScript(vm, `docker logs --tail 25 '${tag}' 2>&1 || true`, null, 'RUNTIME');
+          if (/\/dev\/kvm/i.test(logsTail) || /kvm.*not (found|available)/i.test(logsTail)) {
+            appendDeployLog(dep, '[WARN] Container references /dev/kvm — nested KVM is unavailable inside Termux QEMU (TCG).', 'RUNTIME', 'WARN');
+          }
+        } catch { /* ignore */ }
+        // Detect actual published web port inside VM (e.g. 8006, 6080, 3000, 8080)
         let activePort = port;
         try {
           const psPorts = await runVmSshScript(vm, `docker ps --format '{{.Ports}}'`, null, 'BUILD');
@@ -2409,7 +2519,7 @@ const server = http.createServer(async (req, res) => {
             if (pNum >= 80 && pNum <= 65535 && !mapped.includes(pNum)) mapped.push(pNum);
           }
           if (mapped.length > 0 && !mapped.includes(activePort)) {
-            const preferred = [6080, 8080, 3000, 8000, 5000, 5173, 80];
+            const preferred = [8006, 6080, 8080, 3000, 8000, 5000, 5173, 80];
             activePort = preferred.find((p) => mapped.includes(p)) || mapped[0];
             appendDeployLog(dep, `Auto-switched exposed port from :${port} to live Docker port :${activePort}`, 'SYSTEM', 'INFO');
           }
@@ -2418,13 +2528,26 @@ const server = http.createServer(async (req, res) => {
         dep.localUrl = `http://127.0.0.1:${activePort}`;
         dep.lanUrl = `http://${getLanIp()}:${activePort}`;
         const fwdProc = spawnVmSshForward(dep, vm, activePort);
+        // Wait for container HTTP response through SSH forward before starting TryCloudflare (prevents 502 Bad Gateway)
+        appendDeployLog(dep, `Waiting for HTTP readiness on ${dep.localUrl} (anti-502 probe)...`, 'RUNTIME', 'INFO');
+        let localHttp = 0;
+        for (let i = 0; i < 20; i++) {
+          localHttp = await probeHttpStatus(dep.localUrl, 3000);
+          if (localHttp >= 200 && localHttp < 500) break;
+          await new Promise((r) => setTimeout(r, 2500));
+        }
+        if (localHttp >= 200 && localHttp < 500) {
+          appendDeployLog(dep, `[OK] Local endpoint responding (HTTP ${localHttp}) on :${activePort}`, 'RUNTIME', 'INFO');
+        } else {
+          appendDeployLog(dep, `[WARN] Local port :${activePort} not yet returning HTTP (last=${localHttp || 'REFUSED'}). Starting tunnel anyway and will keep monitoring.`, 'RUNTIME', 'WARN');
+        }
         dep.pid = fwdProc?.pid || vm.pid;
         dep.status = 'RUNNING';
         dep.error = null;
         dep.startedAt = nowIso();
         const procEntry = { app: fwdProc, tunnel: null };
         runningDeploys.set(dep.id, procEntry);
-        appendDeployLog(dep, `[OK] Docker container running inside real root Debian 12 VM → ${dep.localUrl} (LAN: ${dep.lanUrl})`, 'RUNTIME', 'INFO');
+        appendDeployLog(dep, `[OK] Docker container active inside real root Debian 12 VM → ${dep.localUrl} (LAN: ${dep.lanUrl})`, 'RUNTIME', 'INFO');
         let resolvedCf = cfBin;
         if (dep.tunnelMode === 'TRY_CLOUDFLARE' && !resolvedCf) {
           resolvedCf = await ensureTermuxCloudflared(dep);
